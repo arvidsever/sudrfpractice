@@ -1,13 +1,13 @@
 [Unit]
-Description=КАД: непрерывный сбор (6 ч работы, 3 ч паузы, по кругу)
+Description=КАД: последовательные этапы сбора и отдых
 Documentation=file:///srv/sudrfpractice/docs/kad.md
 
 [Service]
 Type=simple
 User=sudrf
 WorkingDirectory=/srv/sudrfpractice
-# Цикл 6+3 часа: старт сдвигается от суток к суткам, картина запросов
-# не повторяется. Замок КАД свой, другие обходы не блокирует.
+# Этапы идут последовательно; после цикла — три часа отдыха.
+# Замок КАД свой, другие обходы не блокирует.
 ExecStart=/srv/sudrfpractice/.venv/bin/python /srv/sudrfpractice/scripts/kad_loop.py
 Restart=always
 RestartSec=60

@@ -46,6 +46,7 @@ from .config import Settings
 from .config import settings as default_settings
 from .db.schema import kad_case, kad_doc, kad_doc_text, kad_window
 from .db.store import save_raw_page
+from .http import CourtOnCooldown, DailyCapReached, _cooldown_after_429, _today
 from .raw import RawStore
 
 log = logging.getLogger("harvester.kad")
@@ -247,9 +248,7 @@ class KadSession:
         settings = (settings or default_settings).model_copy(
             update={"min_delay_seconds": PAUSE_SECONDS, "global_min_delay_seconds": PAUSE_SECONDS}
         )
-        self._pw = sync_playwright().start()
         self._relaunched = False
-        self._launch()
         #: Cookie проверки держим сами: при блокировке адреса клиент
         #: пересобирается под новый адрес выхода, а cookie это пережить
         #: обязаны — на них держится весь доступ к КАД.
@@ -277,9 +276,18 @@ class KadSession:
                 )
             return client
 
-        self.client = CourtClient(settings, client_factory=build)
-        self._refreshed = 0.0
-        self.refresh()
+        # После сбоя запуска следующий этап создаст Playwright в том же процессе.
+        with contextlib.ExitStack() as cleanup:
+            self.client = CourtClient(settings, client_factory=build)
+            cleanup.callback(self.client.close)
+            self._pw = sync_playwright().start()
+            cleanup.callback(self._pw.stop)
+            self._launch()
+            # При обновлении сессии браузер может смениться.
+            cleanup.callback(lambda: self._browser.close())
+            self._refreshed = 0.0
+            self.refresh()
+            self._cleanup = cleanup.pop_all()
 
     def _launch(self) -> None:
         """Поднять браузер с маскировкой.
@@ -334,17 +342,27 @@ class KadSession:
 
     def _capture_pdf(self, route) -> None:
         response = route.fetch()
-        body = response.body()
-        if body[:4] == b"%PDF":
-            self._pdf = body
+        if response.status == 429:
+            self.client.back_off(
+                HOST, _cooldown_after_429(response, self.client.settings), "HTTP 429"
+            )
+        elif response.status == 451:
+            self.client.back_off(HOST, self.client.settings.cooldown_seconds, "HTTP 451")
+        else:
+            body = response.body()
+            if body.startswith(b"%PDF"):
+                self._pdf = body
         route.fulfill(response=response)
 
     def _count(self) -> None:
         """Шаг браузера — тоже запрос к КАД: та же пауза и тот же счётчик."""
-        self.client._throttle(HOST)
-        from .http import _today
-
+        left = self.client.cooldown_left(HOST)
+        if left > 0:
+            raise CourtOnCooldown(f"{HOST}: ещё {left / 60:.0f} мин паузы")
         key = (HOST, _today())
+        if self.client._requests_today.get(key, 0) >= self.client.settings.daily_request_cap:
+            raise DailyCapReached(f"{HOST}: исчерпан дневной потолок")
+        self.client._throttle(HOST)
         self.client._requests_today[key] = self.client._requests_today.get(key, 0) + 1
 
     def refresh(self) -> None:
@@ -457,11 +475,7 @@ class KadSession:
 
         from .http import active_source
 
-        self.client._throttle(HOST)
-        from .http import _today
-
-        key = (HOST, _today())
-        self.client._requests_today[key] = self.client._requests_today.get(key, 0) + 1
+        self._count()
         source = active_source(self.client.settings.source_addresses)
         headers = {
             "User-Agent": UA,
@@ -482,9 +496,16 @@ class KadSession:
         finally:
             client.close()
         self.client._rotate()
+        if response.status_code == 429:
+            self.client.back_off(
+                HOST, _cooldown_after_429(response, self.client.settings), "HTTP 429"
+            )
+            raise CourtOnCooldown(f"{HOST}: HTTP 429, отступаем")
+        if _blocked(response.status_code, response.text):
+            raise Blocked(f"{HOST}: доступ к карточке заблокирован")
         if response.status_code != 200:
             message = f"{HOST}: карточка {response.status_code}"
-            if response.status_code == 404 and not _blocked(response.status_code, response.text):
+            if response.status_code == 404:
                 raise CardNotFound(message)
             raise RuntimeError(message)
         html = response.text
@@ -524,15 +545,15 @@ class KadSession:
         except Exception as exc:  # noqa: BLE001 — встроенный просмотрщик рвёт навигацию
             log.debug("%s: %s", doc_id, exc)
         for _ in range(30):
+            if self.client.cooldown_left(HOST) > 0:
+                raise CourtOnCooldown(f"{HOST}: загрузка PDF приостановлена")
             if self._pdf is not None:
                 break
             self._page.wait_for_timeout(500)
         return self._pdf
 
     def close(self) -> None:
-        self.client.close()
-        self._browser.close()
-        self._pw.stop()
+        self._cleanup.close()
 
 
 # --- поиск -----------------------------------------------------------------
@@ -569,6 +590,8 @@ def _search_with_retry(session, court, start, end, page=1):
     for attempt in range(1, len(_TRANSIENT_BACKOFF) + 2):
         try:
             return session.search(court, start, end, page)
+        except (CourtOnCooldown, DailyCapReached, Blocked):
+            raise
         except Exception as exc:  # noqa: BLE001 — сбой сети не должен ронять прогон
             log.warning(
                 "%s %s—%s стр. %d: попытка %d не удалась: %s",
@@ -797,6 +820,8 @@ def fetch_docs(session, engine: Engine, *, until: float | None = None, chunk: in
                 return stored
             try:
                 instances = session.card_instances(row.case_id)
+            except (CourtOnCooldown, DailyCapReached, Blocked):
+                raise
             except Exception as exc:  # noqa: BLE001
                 if isinstance(exc, CardNotFound):
                     unavailable_cards.add(row.case_id)
@@ -809,8 +834,6 @@ def fetch_docs(session, engine: Engine, *, until: float | None = None, chunk: in
                     log.warning("%s: третья карточка подряд вернула 404 — отступаем", row.case_id)
                 else:
                     log.warning("%s: карточка не получена (%s) — отступаем", row.case_id, exc)
-                from .http import CourtOnCooldown
-
                 session.client.back_off(
                     HOST, session.client.settings.cooldown_seconds, "КАД не отдал карточку"
                 )
@@ -913,10 +936,7 @@ def sweep(
 ) -> dict[str, int]:
     from sqlalchemy import create_engine
 
-    from .http import CourtOnCooldown, DailyCapReached
-
     settings = settings or default_settings
-    engine = create_engine(settings.database_url)
     store = RawStore(settings.raw_root)
     started = time.monotonic()
     seconds = max_hours * 3600
@@ -928,23 +948,15 @@ def sweep(
         search_until = started + seconds / 3
         docs_until = started + seconds * 2 / 3
     result = {"search": 0, "docs": 0, "texts": 0}
-    session = KadSession(settings)
-    try:
+    with contextlib.ExitStack() as cleanup:
+        engine = create_engine(settings.database_url)
+        cleanup.callback(engine.dispose)
+        session = KadSession(settings)
+        cleanup.callback(session.close)
         if only in (None, "search"):
             result["search"] = sweep_search(session, engine, store, until=search_until)
         if only in (None, "docs"):
             result["docs"] = fetch_docs(session, engine, until=docs_until)
         if only in (None, "texts"):
             result["texts"] = fetch_texts(session, engine, store, until=until)
-    except CourtOnCooldown as exc:
-        log.warning("КАД придержал: %s", exc)
-    except DailyCapReached as exc:
-        log.info("%s", exc)
-    except RuntimeError as exc:
-        # Разовый сбой соединения (таймаут/500) не должен ронять весь прогон:
-        # окно остаётся открытым и пересоберётся в следующий запуск.
-        log.warning("КАД: сбой соединения, прогон остановлен: %s", exc)
-    finally:
-        session.close()
-        engine.dispose()
     return result

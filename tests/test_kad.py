@@ -340,7 +340,8 @@ def test_card_404_is_distinguished_from_block_and_other_statuses(monkeypatch) ->
     import httpx
     import pytest
 
-    from harvester.kad import CardNotFound, KadSession
+    from harvester.http import CourtOnCooldown
+    from harvester.kad import HOST, CardNotFound, KadSession
 
     class HttpClient:
         def __init__(self, **kwargs):
@@ -357,15 +358,24 @@ def test_card_404_is_distinguished_from_block_and_other_statuses(monkeypatch) ->
         SimpleNamespace(status_code=404, text="Доступ заблокирован"),
         SimpleNamespace(status_code=451, text="Доступ заблокирован"),
         SimpleNamespace(status_code=503, text="Service Unavailable"),
+        SimpleNamespace(status_code=429, text="Too Many Requests", headers={"Retry-After": "600"}),
     ]
     monkeypatch.setattr(httpx, "Client", HttpClient)
     session = object.__new__(KadSession)
     session._jar = httpx.Cookies()
+    backoffs = []
     session.client = SimpleNamespace(
         _throttle=lambda host: None,
         _requests_today={},
         _rotate=lambda: None,
-        settings=SimpleNamespace(source_addresses=(), request_timeout_seconds=1),
+        cooldown_left=lambda host: 0,
+        back_off=lambda *args: backoffs.append(args),
+        settings=SimpleNamespace(
+            source_addresses=(),
+            request_timeout_seconds=1,
+            daily_request_cap=10,
+            cooldown_seconds=60,
+        ),
     )
 
     with pytest.raises(CardNotFound):
@@ -374,6 +384,64 @@ def test_card_404_is_distinguished_from_block_and_other_statuses(monkeypatch) ->
         with pytest.raises(RuntimeError) as error:
             session.card_instances(uid(1))
         assert not isinstance(error.value, CardNotFound)
+    with pytest.raises(CourtOnCooldown):
+        session.card_instances(uid(1))
+    assert backoffs == [(HOST, 600, "HTTP 429")]
+
+
+def test_browser_and_card_count_share_cooldown_and_daily_cap() -> None:
+    from types import SimpleNamespace
+
+    import httpx
+    import pytest
+
+    from harvester.http import CourtOnCooldown, DailyCapReached
+    from harvester.kad import KadSession
+
+    session = object.__new__(KadSession)
+    session._jar = httpx.Cookies()
+    state = {"cooldown": 1}
+    session.client = SimpleNamespace(
+        cooldown_left=lambda host: state["cooldown"],
+        _throttle=lambda host: None,
+        _requests_today={},
+        settings=SimpleNamespace(daily_request_cap=1),
+    )
+    with pytest.raises(CourtOnCooldown):
+        session._count()
+    state["cooldown"] = 0
+    session._count()
+    with pytest.raises(DailyCapReached):
+        session.card_instances(uid(1))
+
+
+def test_pdf_retry_after_stops_next_stage_requests() -> None:
+    import time
+    from types import SimpleNamespace
+
+    import pytest
+
+    from harvester.http import CourtOnCooldown
+    from harvester.kad import KadSession
+
+    session = object.__new__(KadSession)
+    session._refreshed = time.monotonic()
+    pause = {}
+    session.client = SimpleNamespace(
+        settings=SimpleNamespace(cooldown_seconds=60, daily_request_cap=10),
+        _requests_today={},
+        _throttle=lambda host: None,
+        cooldown_left=lambda host: pause.get(host, 0),
+        back_off=lambda host, seconds, reason: pause.update({host: seconds}),
+    )
+    response = SimpleNamespace(status=429, headers={"retry-after": "600"})
+    route = SimpleNamespace(fetch=lambda: response, fulfill=lambda **kwargs: None)
+    session._page = SimpleNamespace(goto=lambda *a, **kw: session._capture_pdf(route))
+    with pytest.raises(CourtOnCooldown):
+        session.pdf(uid(1), uid(2), "act.pdf")
+    assert pause == {"kad.arbitr.ru": 600}
+    with pytest.raises(CourtOnCooldown):
+        session.card_instances(uid(3))
 
 
 def _kad_docs_sqlite(case_count: int):

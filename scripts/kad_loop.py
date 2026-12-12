@@ -1,36 +1,77 @@
 #!/usr/bin/env python3
-"""Непрерывный сбор КАД: 6 ч работы, 3 ч паузы, по кругу.
-
-В отличие от таймера с фиксированным расписанием, время старта сдвигается
-от цикла к циклу (6 + 3 = 9 ч не кратно 24), поэтому картина запросов
-не повторяется сутки в сутки — это снижает шанс бана по объёму.
-"""
+"""Последовательные этапы сбора КАД и отдых после каждого цикла."""
 
 from __future__ import annotations
 
+import logging
 import signal
-import subprocess
 import sys
 import time
+from datetime import datetime, timedelta
+from datetime import time as day_time
 
-PYTHON = "/srv/sudrfpractice/.venv/bin/python"
-RUN_HOURS = "6"
-PAUSE_SECONDS = 3 * 3600
+from harvester import kad
+from harvester.config import Settings
+from harvester.http import (
+    AlreadyHarvesting,
+    CourtOnCooldown,
+    DailyCapReached,
+    claim_harvest_lock,
+    cooldown_left,
+)
+
+STAGES = ("texts", "search", "docs")
+STAGE_HOURS = 2
+REST_SECONDS = 3 * 3600
+log = logging.getLogger(__name__)
 
 
 def _stop(signum, frame):
-    global child
-    if child is not None and child.poll() is None:
-        child.terminate()
     sys.exit(0)
 
 
-child = None
-signal.signal(signal.SIGTERM, _stop)
-signal.signal(signal.SIGINT, _stop)
+def seconds_until_tomorrow() -> float:
+    now = datetime.now()
+    tomorrow = datetime.combine(now.date() + timedelta(days=1), day_time.min)
+    return max(0.0, tomorrow.timestamp() - now.timestamp())
 
-while True:
-    child = subprocess.Popen([PYTHON, "-m", "harvester", "kad", "--max-hours", RUN_HOURS])
-    child.wait()
-    child = None
-    time.sleep(PAUSE_SECONDS)
+
+def run_cycle(settings: Settings) -> None:
+    for stage in STAGES:
+        log.info("КАД: начало этапа %s", stage)
+        pause = REST_SECONDS if stage == STAGES[-1] else kad.PAUSE_SECONDS
+        try:
+            result = kad.sweep(settings=settings, only=stage, max_hours=STAGE_HOURS)
+        except DailyCapReached as exc:
+            log.warning("КАД: этап %s, дневной предел: %s", stage, exc)
+            pause = max(pause, seconds_until_tomorrow())
+        except (CourtOnCooldown, kad.Blocked) as exc:
+            log.warning("КАД: этап %s приостановлен: %s", stage, exc)
+            pause = max(pause, settings.cooldown_seconds)
+        except Exception:
+            log.exception("КАД: этап %s завершился ошибкой", stage)
+            pause = max(pause, settings.cooldown_seconds)
+        else:
+            log.info("КАД: этап %s завершён: %s", stage, result)
+        pause = max(pause, cooldown_left(kad.HOST))
+        log.info("КАД: после этапа %s пауза %.0f с", stage, pause)
+        time.sleep(pause)
+
+
+def main() -> int:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGINT, _stop)
+    settings = Settings()
+    try:
+        claim_harvest_lock(settings, platform="kad")
+    except AlreadyHarvesting as exc:
+        log.warning("%s", exc)
+        return 75
+    while True:
+        run_cycle(settings)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

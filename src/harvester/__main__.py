@@ -381,7 +381,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "kad":
         import logging
 
-        from .http import AlreadyHarvesting, claim_harvest_lock
+        from .http import AlreadyHarvesting, CourtOnCooldown, DailyCapReached, claim_harvest_lock
         from .kad import Blocked, sweep
 
         logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
@@ -393,10 +393,16 @@ def main(argv: list[str] | None = None) -> int:
             return 75
         try:
             result = sweep(only=args.only, max_hours=args.max_hours)
+        except (CourtOnCooldown, DailyCapReached) as exc:
+            print(f"КАД: сбор приостановлен: {exc}")
+            return 75
         except Blocked as exc:
             # Отказ и со свежими cookie — не «не сейчас», а повод разобраться:
             # падаем, и после второго раза придёт письмо.
             print(exc)
+            return 1
+        except RuntimeError as exc:
+            print(f"КАД: сбой соединения, прогон остановлен: {exc}")
             return 1
         print(f"дел {result['search']}, актов {result['docs']}, текстов {result['texts']}")
         return 0

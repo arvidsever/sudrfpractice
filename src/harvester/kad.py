@@ -232,8 +232,19 @@ class CardNotFound(RuntimeError):
     """Отдельная карточка недоступна, но это не доказывает отказ всего КАД."""
 
 
+class PdfTimeout(TimeoutError):
+    """PDF не удалось получить за ограниченное число попыток."""
+
+
 def _blocked(status: int, text: str) -> bool:
     return status == 451 or "Доступ заблокирован" in text
+
+
+@dataclass(slots=True)
+class _PdfAttempt:
+    pdf: bytes | None = None
+    timeout: bool = False
+    pending: int = 0
 
 
 class KadSession:
@@ -241,6 +252,7 @@ class KadSession:
 
     def __init__(self, settings: Settings | None = None) -> None:
         import httpx
+        from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
         from playwright.sync_api import sync_playwright
 
         from .http import CourtClient
@@ -249,6 +261,7 @@ class KadSession:
             update={"min_delay_seconds": PAUSE_SECONDS, "global_min_delay_seconds": PAUSE_SECONDS}
         )
         self._relaunched = False
+        self._playwright_timeout = PlaywrightTimeoutError
         #: Cookie проверки держим сами: при блокировке адреса клиент
         #: пересобирается под новый адрес выхода, а cookie это пережить
         #: обязаны — на них держится весь доступ к КАД.
@@ -328,7 +341,7 @@ class KadSession:
         # в Playwright проверяется раньше, и вёрстка проверки доходит до
         # своих доменов через continue_, а наши PDF — через fetch.
         self._ctx.route("**/*", self._route)
-        self._pdf: bytes | None = None
+        self._pdf_state = _PdfAttempt()
         self._ctx.route("**/Document/Pdf/**", self._capture_pdf)
         self._page = self._ctx.new_page()
 
@@ -341,18 +354,28 @@ class KadSession:
             route.continue_()
 
     def _capture_pdf(self, route) -> None:
-        response = route.fetch()
-        if response.status == 429:
-            self.client.back_off(
-                HOST, _cooldown_after_429(response, self.client.settings), "HTTP 429"
-            )
-        elif response.status == 451:
-            self.client.back_off(HOST, self.client.settings.cooldown_seconds, "HTTP 451")
-        else:
-            body = response.body()
-            if body.startswith(b"%PDF"):
-                self._pdf = body
-        route.fulfill(response=response)
+        state = self._pdf_state
+        state.pending += 1
+        try:
+            try:
+                response = route.fetch()
+            except self._playwright_timeout:
+                state.timeout = True
+                route.abort()
+                return
+            if response.status == 429:
+                self.client.back_off(
+                    HOST, _cooldown_after_429(response, self.client.settings), "HTTP 429"
+                )
+            elif response.status == 451:
+                self.client.back_off(HOST, self.client.settings.cooldown_seconds, "HTTP 451")
+            else:
+                body = response.body()
+                if body.startswith(b"%PDF"):
+                    state.pdf = body
+            route.fulfill(response=response)
+        finally:
+            state.pending -= 1
 
     def _count(self) -> None:
         """Шаг браузера — тоже запрос к КАД: та же пауза и тот же счётчик."""
@@ -534,23 +557,42 @@ class KadSession:
     def pdf(self, case_id: str, doc_id: str, file_name: str) -> bytes | None:
         if time.monotonic() - self._refreshed > COOKIE_TTL:
             self.refresh()
-        self._count()
-        self._pdf = None
-        try:
-            self._page.goto(
-                f"{BASE}/Document/Pdf/{case_id}/{doc_id}/{file_name}?isAddStamp=True",
-                wait_until="domcontentloaded",
-                timeout=60000,
-            )
-        except Exception as exc:  # noqa: BLE001 — встроенный просмотрщик рвёт навигацию
-            log.debug("%s: %s", doc_id, exc)
-        for _ in range(30):
+        for attempt in range(3):
+            self._count()
+            state = _PdfAttempt()
+            self._pdf_state = state
+            try:
+                self._page.goto(
+                    f"{BASE}/Document/Pdf/{case_id}/{doc_id}/{file_name}?isAddStamp=True",
+                    wait_until="domcontentloaded",
+                    timeout=60000,
+                )
+            except self._playwright_timeout:
+                state.timeout = True
+            except Exception as exc:  # noqa: BLE001 — просмотрщик рвёт навигацию
+                log.debug("%s: %s", doc_id, exc)
+            # 15 секунд обычно; для начатого fetch — ещё до 35 секунд.
+            for wait in range(100):
+                if self.client.cooldown_left(HOST) > 0:
+                    raise CourtOnCooldown(f"{HOST}: загрузка PDF приостановлена")
+                if state.pdf is not None or (state.timeout and not state.pending):
+                    break
+                if wait >= 30 and not state.pending:
+                    break
+                try:
+                    self._page.wait_for_timeout(500)
+                except self._playwright_timeout:
+                    state.timeout = True
+            if state.pending:
+                state.timeout = True
             if self.client.cooldown_left(HOST) > 0:
                 raise CourtOnCooldown(f"{HOST}: загрузка PDF приостановлена")
-            if self._pdf is not None:
-                break
-            self._page.wait_for_timeout(500)
-        return self._pdf
+            if state.pdf is not None or not state.timeout:
+                return state.pdf
+            log.warning("%s: тайм-аут PDF, попытка %d из 3", doc_id, attempt + 1)
+            if attempt < 2:
+                time.sleep(_TRANSIENT_BACKOFF[attempt])
+        raise PdfTimeout(f"{doc_id}: тайм-аут PDF")
 
     def close(self) -> None:
         self._cleanup.close()
@@ -874,6 +916,7 @@ def fetch_texts(session, engine: Engine, store: RawStore, *, until: float | None
 
     fetched = 0
     deferred: set[str] = set()
+    timed_out = 0
     while True:
         with engine.connect() as connection:
             pending = connection.execute(
@@ -893,7 +936,18 @@ def fetch_texts(session, engine: Engine, store: RawStore, *, until: float | None
         for row in pending:
             if until is not None and time.monotonic() > until:
                 return fetched
-            body = session.pdf(row.case_id, row.doc_id, row.file_name)
+            try:
+                body = session.pdf(row.case_id, row.doc_id, row.file_name)
+            except PdfTimeout:
+                timed_out += 1
+                if timed_out >= 3:
+                    session.client.back_off(
+                        HOST, session.client.settings.cooldown_seconds, "тайм-ауты PDF"
+                    )
+                    raise CourtOnCooldown(f"{HOST}: повторные тайм-ауты PDF, отступаем") from None
+                deferred.add(row.doc_id)
+                continue
+            timed_out = 0
             if body is None:
                 log.warning("%s: PDF не отдан", row.doc_id)
                 deferred.add(row.doc_id)

@@ -425,6 +425,7 @@ def test_pdf_retry_after_stops_next_stage_requests() -> None:
     from harvester.kad import KadSession
 
     session = object.__new__(KadSession)
+    session._playwright_timeout = TimeoutError
     session._refreshed = time.monotonic()
     pause = {}
     session.client = SimpleNamespace(
@@ -442,6 +443,145 @@ def test_pdf_retry_after_stops_next_stage_requests() -> None:
     assert pause == {"kad.arbitr.ru": 600}
     with pytest.raises(CourtOnCooldown):
         session.card_instances(uid(3))
+
+
+def test_pdf_timeout_aborts_route_and_retries_with_throttle(monkeypatch) -> None:
+    import time
+    from types import SimpleNamespace
+
+    from harvester import kad
+
+    class Timeout(Exception):
+        pass
+
+    session = object.__new__(kad.KadSession)
+    session._playwright_timeout = Timeout
+    session._refreshed = time.monotonic()
+    counts, sleeps, aborted, fulfilled = [], [], [], []
+    session.client = SimpleNamespace(
+        settings=SimpleNamespace(daily_request_cap=10),
+        _requests_today={},
+        _throttle=lambda host: counts.append(host),
+        cooldown_left=lambda host: 0,
+    )
+    monkeypatch.setattr(kad.time, "sleep", sleeps.append)
+
+    def goto(*args, **kwargs):
+        def fetch():
+            if len(counts) < 3:
+                raise Timeout("fetch timed out")
+            return SimpleNamespace(status=200, body=lambda: b"%PDF recovered")
+
+        session._capture_pdf(
+            SimpleNamespace(
+                fetch=fetch,
+                abort=lambda: aborted.append(True),
+                fulfill=lambda **kw: fulfilled.append(kw),
+            )
+        )
+
+    session._page = SimpleNamespace(goto=goto, wait_for_timeout=lambda ms: None)
+    assert session.pdf(uid(1), uid(2), "act.pdf") == b"%PDF recovered"
+    assert len(counts) == 3
+    assert sleeps == [30, 60]
+    assert len(aborted) == 2 and len(fulfilled) == 1
+    assert sum(session.client._requests_today.values()) == 3
+
+
+def test_pdf_timeout_on_last_wait_is_retried(monkeypatch) -> None:
+    import time
+    from types import SimpleNamespace
+
+    import pytest
+
+    from harvester import kad
+
+    class Timeout(Exception):
+        pass
+
+    session = object.__new__(kad.KadSession)
+    session._playwright_timeout = Timeout
+    session._refreshed = time.monotonic()
+    session.client = SimpleNamespace(
+        settings=SimpleNamespace(daily_request_cap=10),
+        _requests_today={},
+        _throttle=lambda host: None,
+        cooldown_left=lambda host: 0,
+    )
+    monkeypatch.setattr(kad.time, "sleep", lambda seconds: None)
+    waits = []
+
+    def wait(ms):
+        waits.append(ms)
+        if len(waits) % 30 == 0:
+
+            def fetch():
+                raise Timeout("fetch timed out")
+
+            session._capture_pdf(SimpleNamespace(fetch=fetch, abort=lambda: None))
+
+    session._page = SimpleNamespace(goto=lambda *a, **kw: None, wait_for_timeout=wait)
+    with pytest.raises(kad.PdfTimeout):
+        session.pdf(uid(1), uid(2), "act.pdf")
+    assert len(waits) == 90
+    assert sum(session.client._requests_today.values()) == 3
+
+
+def test_pdf_timeout_exhaustion_stops_after_three_consecutive_documents(tmp_path) -> None:
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+
+    import pytest
+
+    from harvester import kad
+    from harvester.db.schema import kad_case, kad_doc, kad_doc_text
+    from harvester.http import CourtOnCooldown
+    from harvester.raw import RawStore
+
+    engine = create_engine("sqlite://")
+    for table in (kad_case, kad_doc, kad_doc_text):
+        table.create(engine)
+    with engine.begin() as connection:
+        connection.execute(
+            kad_case.insert().values(case_id=uid(1), number="А40-1/2026", court_tag="FASMO")
+        )
+        connection.execute(
+            kad_doc.insert(),
+            [
+                dict(
+                    doc_id=str(i),
+                    case_id=uid(1),
+                    instance_id=uid(2),
+                    court_tag="FASMO",
+                    wanted=True,
+                    publish_date=datetime(2026, 1, 10 - i, tzinfo=UTC),
+                    file_name="act.pdf",
+                )
+                for i in range(6)
+            ],
+        )
+    requested, pauses = [], []
+    session = SimpleNamespace(
+        client=SimpleNamespace(
+            settings=SimpleNamespace(cooldown_seconds=600),
+            back_off=lambda *args: pauses.append(args),
+        )
+    )
+
+    def pdf(case_id, doc_id, file_name):
+        requested.append(doc_id)
+        if doc_id != "1":
+            raise kad.PdfTimeout(doc_id)
+        return None
+
+    session.pdf = pdf
+    with pytest.raises(CourtOnCooldown):
+        kad.fetch_texts(session, engine, RawStore(tmp_path))
+    assert requested == ["0", "1", "2", "3", "4"]
+    assert pauses == [(kad.HOST, 600, "тайм-ауты PDF")]
+    with engine.connect() as connection:
+        assert all(row.text_fetched_at is None for row in connection.execute(select(kad_doc)))
+    engine.dispose()
 
 
 def _kad_docs_sqlite(case_count: int):

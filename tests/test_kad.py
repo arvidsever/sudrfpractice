@@ -73,6 +73,105 @@ def test_only_final_acts_and_useful_rulings_are_wanted() -> None:
     assert not wanted("Решения и постановления", "Решение суда первой инстанции", ""), "нет файла"
 
 
+def test_sweep_reserves_time_for_each_stage(monkeypatch, tmp_path) -> None:
+    from types import SimpleNamespace
+
+    from harvester import kad
+    from harvester.config import Settings
+
+    deadlines = {}
+
+    def record(name):
+        def run(*args, until):
+            deadlines[name] = until
+            return 1
+
+        return run
+
+    monkeypatch.setattr(kad, "time", SimpleNamespace(monotonic=lambda: 100.0))
+    monkeypatch.setattr(kad, "KadSession", lambda _: SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(kad, "sweep_search", record("search"))
+    monkeypatch.setattr(kad, "fetch_docs", record("docs"))
+    monkeypatch.setattr(kad, "fetch_texts", record("texts"))
+    settings = Settings(database_url="sqlite://", raw_root=tmp_path)
+
+    assert kad.sweep(settings=settings, max_hours=6) == {"search": 1, "docs": 1, "texts": 1}
+    assert deadlines == {"search": 7300.0, "docs": 14500.0, "texts": 21700.0}
+
+    for stage in ("search", "docs", "texts"):
+        deadlines.clear()
+        kad.sweep(settings=settings, max_hours=6, only=stage)
+        assert deadlines == {stage: 21700.0}
+
+
+def test_texts_retry_only_next_sweep_when_pdf_or_text_is_missing(monkeypatch, tmp_path) -> None:
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+
+    from harvester import kad, vsrf
+    from harvester.db.schema import kad_case, kad_doc, kad_doc_text
+    from harvester.raw import RawStore
+
+    case_id = uid(1)
+    engine = create_engine("sqlite://")
+    for table in (kad_case, kad_doc, kad_doc_text):
+        table.create(engine)
+    documents = {"missing": None, "broken": b"broken", "empty": b"empty", "good": b"good"}
+    with engine.begin() as connection:
+        connection.execute(
+            kad_case.insert().values(case_id=case_id, number="СИП-1/2026", court_tag="SIP")
+        )
+        connection.execute(
+            kad_doc.insert(),
+            [
+                {
+                    "doc_id": doc_id,
+                    "case_id": case_id,
+                    "instance_id": uid(2),
+                    "court_tag": "SIP",
+                    "wanted": True,
+                    "publish_date": datetime(2026, 1, day, tzinfo=UTC),
+                    "file_name": "act.pdf",
+                }
+                for day, doc_id in zip(range(4, 0, -1), documents, strict=True)
+            ],
+        )
+
+    requested = []
+
+    def pdf(case_id, doc_id, file_name):
+        requested.append(doc_id)
+        return documents[doc_id]
+
+    def pdf_text(body, *, layout):
+        if body == b"broken":
+            raise ValueError("битый PDF")
+        if body == b"empty":
+            return " \n"
+        return "Текст судебного акта"
+
+    monkeypatch.setattr(kad, "_save_raw", lambda *args: None)
+    monkeypatch.setattr(vsrf, "pdf_text", pdf_text)
+    session = SimpleNamespace(pdf=pdf)
+    store = RawStore(tmp_path)
+
+    assert kad.fetch_texts(session, engine, store) == 1
+    assert requested == ["missing", "broken", "empty", "good"]
+    with engine.connect() as connection:
+        rows = connection.execute(select(kad_doc.c.doc_id, kad_doc.c.text_fetched_at))
+        fetched = dict(rows.all())
+        assert fetched["missing"] is fetched["broken"] is fetched["empty"] is None
+        assert fetched["good"] is not None
+        text = connection.execute(select(kad_doc_text.c.doc_id, kad_doc_text.c.plain_text)).one()
+        assert text == ("good", "Текст судебного акта")
+
+    documents["missing"] = b"good"
+    requested.clear()
+    assert kad.fetch_texts(session, engine, store) == 1
+    assert requested == ["missing", "broken", "empty"]
+    engine.dispose()
+
+
 class _Response:
     def __init__(self, text: str):
         self.text, self.content, self.url, self.status_code = text, text.encode(), "u", 200
@@ -233,3 +332,147 @@ def test_documents_without_id_are_skipped(db_settings) -> None:
         rows = [r.doc_id for r in connection.execute(select(kad_doc))]
     engine.dispose()
     assert rows == ["d1"]
+
+
+def test_card_404_is_distinguished_from_block_and_other_statuses(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    import httpx
+    import pytest
+
+    from harvester.kad import CardNotFound, KadSession
+
+    class HttpClient:
+        def __init__(self, **kwargs):
+            self.response = responses.pop(0)
+
+        def get(self, url):
+            return self.response
+
+        def close(self):
+            pass
+
+    responses = [
+        SimpleNamespace(status_code=404, text="Not Found"),
+        SimpleNamespace(status_code=404, text="Доступ заблокирован"),
+        SimpleNamespace(status_code=451, text="Доступ заблокирован"),
+        SimpleNamespace(status_code=503, text="Service Unavailable"),
+    ]
+    monkeypatch.setattr(httpx, "Client", HttpClient)
+    session = object.__new__(KadSession)
+    session._jar = httpx.Cookies()
+    session.client = SimpleNamespace(
+        _throttle=lambda host: None,
+        _requests_today={},
+        _rotate=lambda: None,
+        settings=SimpleNamespace(source_addresses=(), request_timeout_seconds=1),
+    )
+
+    with pytest.raises(CardNotFound):
+        session.card_instances(uid(1))
+    for _ in range(3):
+        with pytest.raises(RuntimeError) as error:
+            session.card_instances(uid(1))
+        assert not isinstance(error.value, CardNotFound)
+
+
+def _kad_docs_sqlite(case_count: int):
+    from harvester.db.schema import kad_case, kad_doc
+
+    engine = create_engine("sqlite://")
+    kad_case.create(engine)
+    kad_doc.create(engine)
+    with engine.begin() as connection:
+        connection.execute(
+            kad_case.insert(),
+            [
+                {
+                    "case_id": uid(i),
+                    "number": f"А40-{i}/2026",
+                    "court_tag": "FASMO",
+                    "registration_date": date(2026, 1, case_count - i + 1),
+                }
+                for i in range(1, case_count + 1)
+            ],
+        )
+    return engine
+
+
+def test_one_missing_card_does_not_block_later_cases_and_is_retryable() -> None:
+    from types import SimpleNamespace
+
+    from harvester.db.schema import kad_case
+    from harvester.kad import CardNotFound, fetch_docs
+
+    engine = _kad_docs_sqlite(2)
+    backoffs = []
+
+    class Session:
+        def __init__(self, results):
+            self.results = results
+            self.asked = []
+            self.client = SimpleNamespace(
+                settings=SimpleNamespace(cooldown_seconds=60),
+                back_off=lambda *args: backoffs.append(args),
+            )
+
+        def card_instances(self, case_id):
+            self.asked.append(case_id)
+            result = self.results[case_id]
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+    missing, available = uid(1), uid(2)
+    session = Session({missing: CardNotFound("404"), available: []})
+    assert fetch_docs(session, engine, chunk=1) == 0
+    assert session.asked == [missing, available]
+    assert backoffs == []
+    with engine.connect() as connection:
+        fetched_at = dict(
+            connection.execute(select(kad_case.c.case_id, kad_case.c.docs_fetched_at)).all()
+        )
+    assert fetched_at[missing] is None
+    assert fetched_at[available] is not None
+
+    retry = Session({missing: []})
+    assert fetch_docs(retry, engine, chunk=1) == 0
+    assert retry.asked == [missing]
+    engine.dispose()
+    assert not backoffs
+
+
+def test_three_consecutive_card_404s_back_off_across_chunks_and_reset_on_success() -> None:
+    from types import SimpleNamespace
+
+    import pytest
+
+    from harvester.http import CourtOnCooldown
+    from harvester.kad import HOST, CardNotFound, fetch_docs
+
+    engine = _kad_docs_sqlite(5)
+    backoffs = []
+    case_ids = [uid(i) for i in range(1, 6)]
+
+    class Session:
+        client = SimpleNamespace(
+            settings=SimpleNamespace(cooldown_seconds=60),
+            back_off=lambda *args: backoffs.append(args),
+        )
+
+        def __init__(self):
+            self.asked = []
+
+        def card_instances(self, case_id):
+            self.asked.append(case_id)
+            if case_id != case_ids[1]:
+                raise CardNotFound("404")
+            return []
+
+    session = Session()
+    with pytest.raises(CourtOnCooldown):
+        fetch_docs(session, engine, chunk=1)
+
+    assert session.asked == case_ids
+    assert backoffs == [(HOST, 60, "КАД не отдал карточку")]
+    engine.dispose()

@@ -80,6 +80,8 @@ SEARCH_CAP = 1000
 RECOUNT_DAYS = 7
 #: Как часто перечитывать документы дела, пока у нашей инстанции нет итога.
 REFETCH_DAYS = 14
+# После трёх карточек без ответа подряд отступаем, как при сбое выдачи ВС РФ.
+_CARD_404_FAILURES = 3
 #: Пауза между запросами к КАД. 18.10.2026 при трёх секундах и
 #: полутора сотнях запросов за полчаса КАД ответил 429.
 PAUSE_SECONDS = 6.0
@@ -223,6 +225,10 @@ def _ms_date(value: str | None) -> datetime | None:
 
 class Blocked(RuntimeError):
     """КАД отказал после свежих cookie и перезапуска браузера: прогон кончается, а не долбит."""
+
+
+class CardNotFound(RuntimeError):
+    """Отдельная карточка недоступна, но это не доказывает отказ всего КАД."""
 
 
 def _blocked(status: int, text: str) -> bool:
@@ -477,7 +483,10 @@ class KadSession:
             client.close()
         self.client._rotate()
         if response.status_code != 200:
-            raise RuntimeError(f"{HOST}: карточка {response.status_code}")
+            message = f"{HOST}: карточка {response.status_code}"
+            if response.status_code == 404 and not _blocked(response.status_code, response.text):
+                raise CardNotFound(message)
+            raise RuntimeError(message)
         html = response.text
         instances = []
         for m in re.finditer(
@@ -763,6 +772,8 @@ def fetch_docs(session, engine: Engine, *, until: float | None = None, chunk: in
         .exists()
     )
     stored = 0
+    unavailable_cards: set[str] = set()
+    consecutive_404s = 0
     while True:
         with engine.connect() as connection:
             pending = connection.execute(
@@ -771,7 +782,8 @@ def fetch_docs(session, engine: Engine, *, until: float | None = None, chunk: in
                     or_(
                         kad_case.c.docs_fetched_at.is_(None),
                         and_(kad_case.c.docs_fetched_at < stale, ~finished),
-                    )
+                    ),
+                    kad_case.c.case_id.not_in(unavailable_cards),
                 )
                 .order_by(
                     kad_case.c.docs_fetched_at.nulls_first(), kad_case.c.registration_date.desc()
@@ -786,13 +798,24 @@ def fetch_docs(session, engine: Engine, *, until: float | None = None, chunk: in
             try:
                 instances = session.card_instances(row.case_id)
             except Exception as exc:  # noqa: BLE001
-                log.warning("%s: карточка не получена (%s) — отступаем", row.case_id, exc)
+                if isinstance(exc, CardNotFound):
+                    unavailable_cards.add(row.case_id)
+                    consecutive_404s += 1
+                    log.warning(
+                        "%s: карточка вернула 404 — оставляем до следующего прогона", row.case_id
+                    )
+                    if consecutive_404s < _CARD_404_FAILURES:
+                        continue
+                    log.warning("%s: третья карточка подряд вернула 404 — отступаем", row.case_id)
+                else:
+                    log.warning("%s: карточка не получена (%s) — отступаем", row.case_id, exc)
                 from .http import CourtOnCooldown
 
                 session.client.back_off(
                     HOST, session.client.settings.cooldown_seconds, "КАД не отдал карточку"
                 )
                 raise CourtOnCooldown(f"{HOST}: карточка недоступна, отступаем") from exc
+            consecutive_404s = 0
             for instance in instances:
                 court = (instance.get("Court") or {}).get("Tag")
                 if court not in COURTS:
@@ -820,11 +843,14 @@ def fetch_docs(session, engine: Engine, *, until: float | None = None, chunk: in
 
 
 def fetch_texts(session, engine: Engine, store: RawStore, *, until: float | None = None) -> int:
-    """PDF нужных актов с `TEXTS_FROM`, от свежих к старым. Не отдался
-    файл — акт отмечается взятым без текста, чтобы не вставать на нём."""
+    """PDF нужных актов с `TEXTS_FROM`, от свежих к старым.
+
+    Если текст не получен, акт остаётся в очереди до следующего прогона.
+    """
     from .vsrf import pdf_text
 
     fetched = 0
+    deferred: set[str] = set()
     while True:
         with engine.connect() as connection:
             pending = connection.execute(
@@ -832,6 +858,7 @@ def fetch_texts(session, engine: Engine, store: RawStore, *, until: float | None
                 .where(
                     kad_doc.c.wanted,
                     kad_doc.c.text_fetched_at.is_(None),
+                    kad_doc.c.doc_id.not_in(deferred),
                     kad_doc.c.publish_date
                     >= datetime.combine(TEXTS_FROM, datetime.min.time(), UTC),
                 )
@@ -844,14 +871,9 @@ def fetch_texts(session, engine: Engine, store: RawStore, *, until: float | None
             if until is not None and time.monotonic() > until:
                 return fetched
             body = session.pdf(row.case_id, row.doc_id, row.file_name)
-            with engine.begin() as connection:
-                connection.execute(
-                    update(kad_doc)
-                    .where(kad_doc.c.doc_id == row.doc_id)
-                    .values(text_fetched_at=func.now())
-                )
             if body is None:
                 log.warning("%s: PDF не отдан", row.doc_id)
+                deferred.add(row.doc_id)
                 continue
             url = f"{BASE}/Document/Pdf/{row.case_id}/{row.doc_id}/{row.file_name}"
             raw_id = _save_raw(engine, store, url, body, "kad_pdf")
@@ -859,7 +881,12 @@ def fetch_texts(session, engine: Engine, store: RawStore, *, until: float | None
                 text = pdf_text(body, layout=True)
             except Exception as exc:  # noqa: BLE001 — один битый PDF не роняет сбор
                 log.warning("%s: текст не вынут: %s", row.doc_id, exc)
-                text = ""
+                deferred.add(row.doc_id)
+                continue
+            if not text.strip():
+                log.warning("%s: PDF не содержит текста", row.doc_id)
+                deferred.add(row.doc_id)
+                continue
             statement = insert(kad_doc_text).values(
                 doc_id=row.doc_id, raw_page_id=raw_id, plain_text=text
             )
@@ -872,6 +899,11 @@ def fetch_texts(session, engine: Engine, store: RawStore, *, until: float | None
                             "raw_page_id": statement.excluded.raw_page_id,
                         },
                     )
+                )
+                connection.execute(
+                    update(kad_doc)
+                    .where(kad_doc.c.doc_id == row.doc_id)
+                    .values(text_fetched_at=func.now())
                 )
             fetched += 1
 
@@ -886,14 +918,22 @@ def sweep(
     settings = settings or default_settings
     engine = create_engine(settings.database_url)
     store = RawStore(settings.raw_root)
-    until = time.monotonic() + max_hours * 3600
+    started = time.monotonic()
+    seconds = max_hours * 3600
+    until = started + seconds
+    search_until = docs_until = until
+    if only is None:
+        # Очереди поиска и карточек могут занять весь прогон. Оставляем
+        # время на PDF; остаток времени раннего этапа достаётся следующему.
+        search_until = started + seconds / 3
+        docs_until = started + seconds * 2 / 3
     result = {"search": 0, "docs": 0, "texts": 0}
     session = KadSession(settings)
     try:
         if only in (None, "search"):
-            result["search"] = sweep_search(session, engine, store, until=until)
+            result["search"] = sweep_search(session, engine, store, until=search_until)
         if only in (None, "docs"):
-            result["docs"] = fetch_docs(session, engine, until=until)
+            result["docs"] = fetch_docs(session, engine, until=docs_until)
         if only in (None, "texts"):
             result["texts"] = fetch_texts(session, engine, store, until=until)
     except CourtOnCooldown as exc:

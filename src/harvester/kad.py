@@ -16,10 +16,7 @@
 документов — обычным `CourtClient` с этими cookie; PDF — тем же браузером,
 потому что у каждого файла своя проверка, решаемая скриптом страницы.
 Cookie `wasm` живёт около 10 минут — сессия обновляет их сама.
-Отказ (429, 451, страница придержания) сперва пробует другой адрес выхода
-(`source_addresses`, решение владельца в `docs/ethics.md`); адреса
-кончились — отступление, а на 451 со свежими cookie ещё и один перезапуск
-браузера под новый отпечаток; не помогло — прогон кончается.
+При отказе (429, 451, страница придержания) сессия отступает.
 
 Маскировка (решение владельца 18.10.2026) по мотивам `cookie-fetcher`
 проекта court-case-monitor (zeotq, CC BY-NC 4.0 — см. THIRD_PARTY_NOTICES.md):
@@ -225,7 +222,7 @@ def _ms_date(value: str | None) -> datetime | None:
 
 
 class Blocked(RuntimeError):
-    """КАД отказал после свежих cookie и перезапуска браузера: прогон кончается, а не долбит."""
+    """КАД не выдал cookie проверки или доступ к карточке заблокирован."""
 
 
 class CardNotFound(RuntimeError):
@@ -260,7 +257,6 @@ class KadSession:
         settings = (settings or default_settings).model_copy(
             update={"min_delay_seconds": PAUSE_SECONDS, "global_min_delay_seconds": PAUSE_SECONDS}
         )
-        self._relaunched = False
         self._playwright_timeout = PlaywrightTimeoutError
         #: Cookie проверки держим сами: при блокировке адреса клиент
         #: пересобирается под новый адрес выхода, а cookie это пережить
@@ -296,8 +292,7 @@ class KadSession:
             self._pw = sync_playwright().start()
             cleanup.callback(self._pw.stop)
             self._launch()
-            # При обновлении сессии браузер может смениться.
-            cleanup.callback(lambda: self._browser.close())
+            cleanup.callback(self._browser.close)
             self._refreshed = 0.0
             self.refresh()
             self._cleanup = cleanup.pop_all()
@@ -396,8 +391,73 @@ class KadSession:
         проверка смотрит не только на cookie, но и на то, как страницей
         управляли; мгновенный клик сразу после загрузки — признак скрипта.
         """
-        self._count()
-        self._page.goto(BASE + "/", wait_until="domcontentloaded", timeout=60000)
+
+        class RefreshTimeout(Exception):
+            pass
+
+        refusals = []
+
+        def observe(response):
+            if response.url.startswith(BASE + "/") and response.status in (429, 451):
+                refusals.append(response)
+
+        def check(response=None, *, inspect_page=True):
+            self._check_refresh_denial(
+                refusals[0] if refusals else response, inspect_page=inspect_page
+            )
+
+        def step(call):
+            try:
+                return call()
+            except self._playwright_timeout as exc:
+                check()
+                raise RefreshTimeout from exc
+
+        self._page.on("response", observe)
+        try:
+            for attempt in range(2):
+                try:
+                    self._count()
+                    response = step(
+                        lambda: self._page.goto(
+                            BASE + "/", wait_until="domcontentloaded", timeout=60000
+                        )
+                    )
+                    check(response)
+                    self._refresh_form(step, check)
+                    return
+                except RefreshTimeout as exc:
+                    if attempt:
+                        self.client.back_off(
+                            HOST,
+                            self.client.settings.cooldown_seconds,
+                            "тайм-аут обновления cookie",
+                        )
+                        raise CourtOnCooldown(
+                            f"{HOST}: повторный тайм-аут обновления cookie"
+                        ) from exc
+                    log.warning("КАД: тайм-аут обновления cookie, повтор через 30 секунд")
+                    self._page.wait_for_timeout(30000)
+                    check()
+        finally:
+            self._page.remove_listener("response", observe)
+
+    def _check_refresh_denial(self, response, *, inspect_page: bool) -> None:
+        if response is not None and response.status in (429, 451):
+            self.client.back_off(
+                HOST, _cooldown_after_429(response, self.client.settings), f"HTTP {response.status}"
+            )
+            raise CourtOnCooldown(f"{HOST}: HTTP {response.status}, отступаем")
+        if not inspect_page:
+            return
+        text = ""
+        with contextlib.suppress(Exception):
+            text = self._page.content()
+        if _blocked(0, text):
+            self.client.back_off(HOST, self.client.settings.cooldown_seconds, "отказ КАД")
+            raise CourtOnCooldown(f"{HOST}: отказ КАД, отступаем")
+
+    def _refresh_form(self, step, check) -> None:
         self._page.wait_for_timeout(8000)
         # Окна уведомления может не быть.
         with contextlib.suppress(Exception):
@@ -409,52 +469,38 @@ class KadSession:
                 await new Promise(resolve => setTimeout(resolve, 250));
             }"""
         )
-        self._page.fill("#sug-cases textarea, #sug-cases input", "СИП-1/2026")
-        self._page.click("#b-form-submit button", delay=100)
+        step(lambda: self._page.fill("#sug-cases textarea, #sug-cases input", "СИП-1/2026"))
+        check()
+        try:
+            self._page.click("#b-form-submit button", delay=100)
+        finally:
+            check()
         # Ожидание с растущей задержкой: cookie приходят не мгновенно, а
         # постоянный интервал опрашивает страницу ровнее человека.
         delay = 500
         for _ in range(20):
+            check(inspect_page=False)
             if any(c["name"] == "wasm" for c in self._ctx.cookies(BASE)):
                 break
             self._page.wait_for_timeout(delay)
             delay = min(int(delay * 1.5), 3000)
         else:
+            check()
             raise Blocked("КАД не выдал cookie проверки браузера")
+        check()
         self._jar.clear()
         for c in self._ctx.cookies(BASE):
             self._jar.set(c["name"], c["value"], domain=c["domain"], path=c["path"])
         self._refreshed = time.monotonic()
         log.info("КАД: cookie обновлены")
 
-    def _relaunch(self) -> None:
-        """Свежий браузер — новый отпечаток.
-
-        КАД, задержавший запрос со свежими cookie, мог запомнить не только
-        сессию, но и сам браузер. Один перезапуск за прогон дешевле, чем
-        конец прогона на первой же 451.
-        """
-        log.info("КАД: браузер перезапускается под новый отпечаток")
-        for close in (self._page.close, self._ctx.close, self._browser.close):
-            with contextlib.suppress(Exception):
-                close()
-        self._relaunched = True
-        self._launch()
-        self.refresh()
-
     def _send(self, call):
         if time.monotonic() - self._refreshed > COOKIE_TTL:
             self.refresh()
         response = call()
         if _blocked(response.status_code, response.text):
-            self.refresh()
-            response = call()
-            if _blocked(response.status_code, response.text):
-                if not self._relaunched:
-                    self._relaunch()
-                    response = call()
-                if _blocked(response.status_code, response.text):
-                    raise Blocked(f"КАД: {response.status_code} и со свежими cookie")
+            self.client.back_off(HOST, self.client.settings.cooldown_seconds, "отказ КАД")
+            raise CourtOnCooldown(f"{HOST}: отказ КАД, отступаем")
         return response
 
     def search(self, court: str, start: date, end: date, page: int = 1):

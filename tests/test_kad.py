@@ -684,3 +684,103 @@ def test_three_consecutive_card_404s_back_off_across_chunks_and_reset_on_success
     assert session.asked == case_ids
     assert backoffs == [(HOST, 60, "КАД не отдал карточку")]
     engine.dispose()
+
+
+def test_refresh_timeout_retries_once_and_stops_outer_search(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    import pytest
+
+    from harvester import kad
+
+    class Timeout(Exception):
+        pass
+
+    session = object.__new__(kad.KadSession)
+    session._playwright_timeout = Timeout
+    counts, sleeps = [], []
+    session._count = lambda: counts.append(1)
+    session.client = SimpleNamespace(
+        settings=SimpleNamespace(cooldown_seconds=60), back_off=lambda *args: None
+    )
+    session._page = SimpleNamespace(
+        wait_for_timeout=lambda ms: sleeps.append(ms),
+        goto=lambda *a, **kw: (_ for _ in ()).throw(Timeout()),
+        content=lambda: "",
+        on=lambda *a: None,
+        remove_listener=lambda *a: None,
+    )
+    monkeypatch.setattr(kad.time, "sleep", sleeps.append)
+    session.search = lambda *args: session.refresh()
+    with pytest.raises(kad.CourtOnCooldown):
+        kad._search_with_retry(session, "court", None, None)
+    assert len(counts) == 2
+    assert sleeps == [30000]
+
+
+def test_refresh_denial_yields_without_retry(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    import pytest
+
+    from harvester import kad
+    from harvester.http import CourtOnCooldown
+
+    session = object.__new__(kad.KadSession)
+    session._playwright_timeout = TimeoutError
+    counts, backoffs, sleeps = [], [], []
+    session._count = lambda: counts.append(1)
+    session.client = SimpleNamespace(
+        settings=SimpleNamespace(cooldown_seconds=60),
+        back_off=lambda *args: backoffs.append(args),
+    )
+    session._page = SimpleNamespace(
+        goto=lambda *a, **kw: SimpleNamespace(status=429, headers={"retry-after": "600"}),
+        on=lambda *a: None,
+        remove_listener=lambda *a: None,
+    )
+    monkeypatch.setattr(kad.time, "sleep", sleeps.append)
+    with pytest.raises(CourtOnCooldown):
+        session.refresh()
+    assert counts == [1]
+    assert backoffs == [(kad.HOST, 600, "HTTP 429")]
+    assert sleeps == []
+
+
+def test_refresh_fill_timeout_then_success(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from harvester import kad
+
+    class Timeout(Exception):
+        pass
+
+    session = object.__new__(kad.KadSession)
+    session._playwright_timeout = Timeout
+    counts, waits, fills = [], [], []
+    session._count = lambda: counts.append(1)
+
+    def fill(*args):
+        fills.append(1)
+        if len(fills) == 1:
+            raise Timeout()
+
+    session._page = SimpleNamespace(
+        on=lambda *a: None,
+        remove_listener=lambda *a: None,
+        goto=lambda *a, **kw: SimpleNamespace(status=200),
+        content=lambda: "",
+        wait_for_timeout=waits.append,
+        click=lambda *a, **kw: None,
+        mouse=SimpleNamespace(move=lambda *a, **kw: None),
+        evaluate=lambda *a: None,
+        fill=fill,
+    )
+    session._ctx = SimpleNamespace(
+        cookies=lambda *a: [{"name": "wasm", "value": "ok", "domain": "kad.arbitr.ru", "path": "/"}]
+    )
+    session._jar = SimpleNamespace(clear=lambda: None, set=lambda *a, **kw: None)
+    session.refresh()
+    assert len(counts) == 2
+    assert len(fills) == 2
+    assert waits == [8000, 30000, 8000]

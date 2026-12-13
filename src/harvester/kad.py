@@ -35,6 +35,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 
+import httpx
 from selectolax.parser import HTMLParser
 from sqlalchemy import Engine, and_, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
@@ -79,7 +80,7 @@ RECOUNT_DAYS = 7
 #: Как часто перечитывать документы дела, пока у нашей инстанции нет итога.
 REFETCH_DAYS = 14
 # После трёх карточек без ответа подряд отступаем, как при сбое выдачи ВС РФ.
-_CARD_404_FAILURES = 3
+_CARD_FAILURES = 3
 #: Пауза между запросами к КАД. 18.10.2026 при трёх секундах и
 #: полутора сотнях запросов за полчаса КАД ответил 429.
 PAUSE_SECONDS = 6.0
@@ -248,7 +249,6 @@ class KadSession:
     """Браузер для cookie и PDF, `CourtClient` для остального."""
 
     def __init__(self, settings: Settings | None = None) -> None:
-        import httpx
         from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
         from playwright.sync_api import sync_playwright
 
@@ -539,8 +539,6 @@ class KadSession:
         `InstanceDocumentsPage` (он JSON отдаёт).
         """
         import re
-
-        import httpx
 
         from .http import active_source
 
@@ -884,7 +882,7 @@ def fetch_docs(session, engine: Engine, *, until: float | None = None, chunk: in
     )
     stored = 0
     unavailable_cards: set[str] = set()
-    consecutive_404s = 0
+    consecutive_unavailable = 0
     while True:
         with engine.connect() as connection:
             pending = connection.execute(
@@ -911,22 +909,24 @@ def fetch_docs(session, engine: Engine, *, until: float | None = None, chunk: in
             except (CourtOnCooldown, DailyCapReached, Blocked):
                 raise
             except Exception as exc:  # noqa: BLE001
-                if isinstance(exc, CardNotFound):
+                if isinstance(exc, (CardNotFound, httpx.TimeoutException)):
                     unavailable_cards.add(row.case_id)
-                    consecutive_404s += 1
+                    consecutive_unavailable += 1
                     log.warning(
-                        "%s: карточка вернула 404 — оставляем до следующего прогона", row.case_id
+                        "%s: карточка недоступна (%s) — оставляем до следующего прогона",
+                        row.case_id,
+                        exc,
                     )
-                    if consecutive_404s < _CARD_404_FAILURES:
+                    if consecutive_unavailable < _CARD_FAILURES:
                         continue
-                    log.warning("%s: третья карточка подряд вернула 404 — отступаем", row.case_id)
+                    log.warning("%s: третья карточка подряд недоступна — отступаем", row.case_id)
                 else:
                     log.warning("%s: карточка не получена (%s) — отступаем", row.case_id, exc)
                 session.client.back_off(
                     HOST, session.client.settings.cooldown_seconds, "КАД не отдал карточку"
                 )
                 raise CourtOnCooldown(f"{HOST}: карточка недоступна, отступаем") from exc
-            consecutive_404s = 0
+            consecutive_unavailable = 0
             for instance in instances:
                 court = (instance.get("Court") or {}).get("Tag")
                 if court not in COURTS:

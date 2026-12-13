@@ -6,9 +6,12 @@ import json
 from datetime import date
 from pathlib import Path
 
+import httpx
+import pytest
 from sqlalchemy import create_engine, func, select
 
 from harvester.kad import (
+    CardNotFound,
     _ms_date,
     fetch_docs,
     parse_search,
@@ -606,11 +609,11 @@ def _kad_docs_sqlite(case_count: int):
     return engine
 
 
-def test_one_missing_card_does_not_block_later_cases_and_is_retryable() -> None:
+@pytest.mark.parametrize("error", [CardNotFound("404"), httpx.ReadTimeout("timeout")])
+def test_one_missing_card_does_not_block_later_cases_and_is_retryable(error) -> None:
     from types import SimpleNamespace
 
     from harvester.db.schema import kad_case
-    from harvester.kad import CardNotFound, fetch_docs
 
     engine = _kad_docs_sqlite(2)
     backoffs = []
@@ -632,7 +635,7 @@ def test_one_missing_card_does_not_block_later_cases_and_is_retryable() -> None:
             return result
 
     missing, available = uid(1), uid(2)
-    session = Session({missing: CardNotFound("404"), available: []})
+    session = Session({missing: error, available: []})
     assert fetch_docs(session, engine, chunk=1) == 0
     assert session.asked == [missing, available]
     assert backoffs == []
@@ -650,13 +653,12 @@ def test_one_missing_card_does_not_block_later_cases_and_is_retryable() -> None:
     assert not backoffs
 
 
-def test_three_consecutive_card_404s_back_off_across_chunks_and_reset_on_success() -> None:
+@pytest.mark.parametrize("mixed", [False, True])
+def test_three_consecutive_card_failures_back_off_across_chunks_and_reset_on_success(mixed) -> None:
     from types import SimpleNamespace
 
-    import pytest
-
     from harvester.http import CourtOnCooldown
-    from harvester.kad import HOST, CardNotFound, fetch_docs
+    from harvester.kad import HOST
 
     engine = _kad_docs_sqlite(5)
     backoffs = []
@@ -674,6 +676,8 @@ def test_three_consecutive_card_404s_back_off_across_chunks_and_reset_on_success
         def card_instances(self, case_id):
             self.asked.append(case_id)
             if case_id != case_ids[1]:
+                if mixed and case_id == case_ids[3]:
+                    raise httpx.ReadTimeout("timeout")
                 raise CardNotFound("404")
             return []
 

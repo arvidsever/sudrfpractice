@@ -459,6 +459,7 @@ class CourtClient:
         json: object = None,
         arm_back_off: bool = True,
         ignore_cooldown: bool = False,
+        return_503: bool = False,
     ) -> Response:
         """Запрос через дроссель.
 
@@ -547,6 +548,13 @@ class CourtClient:
                         rotations += 1
                         continue
                     self.back_off(host, self.settings.cooldown_seconds, "суд придержал адрес")
+                if response.status_code == 503 and return_503:
+                    return Response(
+                        url=url,
+                        status_code=503,
+                        content=response.content,
+                        headers=dict(response.headers),
+                    )
                 if response.status_code >= 500:
                     last_error = httpx.HTTPStatusError(
                         f"{response.status_code}", request=response.request, response=response

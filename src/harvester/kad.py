@@ -494,10 +494,39 @@ class KadSession:
         self._refreshed = time.monotonic()
         log.info("КАД: cookie обновлены")
 
+    def _retry_503(self, call):
+        """Повторить временную недоступность с ограниченной частотой."""
+        for attempt in range(3):
+            response = call()
+            if response.status_code != 503 or _blocked(response.status_code, response.text):
+                return response
+            if self.client.cooldown_left(HOST) > 0:
+                raise CourtOnCooldown(f"{HOST}: общая пауза после HTTP 503")
+            raw = response.headers.get("retry-after") or response.headers.get("Retry-After")
+            try:
+                requested = max(0, int(raw)) if raw else 0
+            except ValueError:
+                from email.utils import parsedate_to_datetime
+
+                try:
+                    requested = max(
+                        0.0, (parsedate_to_datetime(raw) - datetime.now(UTC)).total_seconds()
+                    )
+                except (TypeError, ValueError, OverflowError):
+                    requested = 0.0
+            if attempt == 2 or requested > (30, 60)[attempt]:
+                self.client.back_off(
+                    HOST, max(requested, self.client.settings.cooldown_seconds), "HTTP 503"
+                )
+                raise CourtOnCooldown(f"{HOST}: HTTP 503, отступаем")
+            delay = (30, 60)[attempt]
+            log.warning("%s: HTTP 503, повтор через %d с", HOST, delay)
+            time.sleep(delay)
+
     def _send(self, call):
         if time.monotonic() - self._refreshed > COOKIE_TTL:
             self.refresh()
-        response = call()
+        response = self._retry_503(call)
         if _blocked(response.status_code, response.text):
             self.client.back_off(HOST, self.client.settings.cooldown_seconds, "отказ КАД")
             raise CourtOnCooldown(f"{HOST}: отказ КАД, отступаем")
@@ -515,10 +544,16 @@ class KadSession:
             "CaseNumbers": [],
             "WithVKSInstances": False,
         }
-        return self._send(lambda: self.client.post(f"{BASE}/Kad/SearchInstances", json=payload))
+        return self._send(
+            lambda: self.client.request(
+                "POST", f"{BASE}/Kad/SearchInstances", json=payload, return_503=True
+            )
+        )
 
     def card(self, case_id: str):
-        return self._send(lambda: self.client.get(f"{BASE}/Card/{case_id}"))
+        return self._send(
+            lambda: self.client.request("GET", f"{BASE}/Card/{case_id}", return_503=True)
+        )
 
     #: Соответствие заголовка инстанции её уровню в JSON карточки.
     _LEVEL_BY_TITLE = {
@@ -542,34 +577,39 @@ class KadSession:
 
         from .http import active_source
 
-        self._count()
-        source = active_source(self.client.settings.source_addresses)
-        headers = {
-            "User-Agent": UA,
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-            "Accept-Language": "ru-RU,ru;q=0.9",
-            "Referer": BASE + "/",
-            "Origin": BASE,
-        }
-        client = httpx.Client(
-            headers=headers,
-            cookies=self._jar,
-            follow_redirects=True,
-            timeout=self.client.settings.request_timeout_seconds,
-            transport=httpx.HTTPTransport(local_address=source) if source else None,
-        )
-        try:
-            response = client.get(f"{BASE}/Card/{case_id}")
-        finally:
-            client.close()
-        self.client._rotate()
-        if response.status_code == 429:
-            self.client.back_off(
-                HOST, _cooldown_after_429(response, self.client.settings), "HTTP 429"
+        def request_card():
+            self._count()
+            source = active_source(self.client.settings.source_addresses)
+            headers = {
+                "User-Agent": UA,
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "Accept-Language": "ru-RU,ru;q=0.9",
+                "Referer": BASE + "/",
+                "Origin": BASE,
+            }
+            client = httpx.Client(
+                headers=headers,
+                cookies=self._jar,
+                follow_redirects=True,
+                timeout=self.client.settings.request_timeout_seconds,
+                transport=httpx.HTTPTransport(local_address=source) if source else None,
             )
-            raise CourtOnCooldown(f"{HOST}: HTTP 429, отступаем")
-        if _blocked(response.status_code, response.text):
-            raise Blocked(f"{HOST}: доступ к карточке заблокирован")
+            try:
+                response = client.get(f"{BASE}/Card/{case_id}")
+            finally:
+                client.close()
+            if response.status_code != 503:
+                self.client._rotate()
+            if response.status_code == 429:
+                self.client.back_off(
+                    HOST, _cooldown_after_429(response, self.client.settings), "HTTP 429"
+                )
+                raise CourtOnCooldown(f"{HOST}: HTTP 429, отступаем")
+            if _blocked(response.status_code, response.text):
+                raise Blocked(f"{HOST}: доступ к карточке заблокирован")
+            return response
+
+        response = self._retry_503(request_card)
         if response.status_code != 200:
             message = f"{HOST}: карточка {response.status_code}"
             if response.status_code == 404:
@@ -592,9 +632,11 @@ class KadSession:
 
     def docs(self, instance_id: str, case_id: str, page: int = 1):
         return self._send(
-            lambda: self.client.get(
+            lambda: self.client.request(
+                "GET",
                 f"{BASE}/Kad/InstanceDocumentsPage?id={instance_id}&caseId={case_id}"
-                f"&withProtocols=true&perPage=30&page={page}"
+                f"&withProtocols=true&perPage=30&page={page}",
+                return_503=True,
             )
         )
 

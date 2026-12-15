@@ -360,7 +360,6 @@ def test_card_404_is_distinguished_from_block_and_other_statuses(monkeypatch) ->
         SimpleNamespace(status_code=404, text="Not Found"),
         SimpleNamespace(status_code=404, text="Доступ заблокирован"),
         SimpleNamespace(status_code=451, text="Доступ заблокирован"),
-        SimpleNamespace(status_code=503, text="Service Unavailable"),
         SimpleNamespace(status_code=429, text="Too Many Requests", headers={"Retry-After": "600"}),
     ]
     monkeypatch.setattr(httpx, "Client", HttpClient)
@@ -383,7 +382,7 @@ def test_card_404_is_distinguished_from_block_and_other_statuses(monkeypatch) ->
 
     with pytest.raises(CardNotFound):
         session.card_instances(uid(1))
-    for _ in range(3):
+    for _ in range(2):
         with pytest.raises(RuntimeError) as error:
             session.card_instances(uid(1))
         assert not isinstance(error.value, CardNotFound)
@@ -788,3 +787,120 @@ def test_refresh_fill_timeout_then_success(monkeypatch) -> None:
     assert len(counts) == 2
     assert len(fills) == 2
     assert waits == [8000, 30000, 8000]
+
+
+@pytest.mark.parametrize("kind", ["search", "docs", "card"])
+def test_kad_503_retries_are_limited_and_throttled(monkeypatch, kind) -> None:
+    from types import SimpleNamespace
+
+    from harvester import kad
+
+    responses = [httpx.Response(503), httpx.Response(503), httpx.Response(200)]
+    waits, calls, counts = [], [], []
+    session = object.__new__(kad.KadSession)
+    session._refreshed = float("inf")
+    session._jar = httpx.Cookies()
+    settings = SimpleNamespace(
+        source_addresses=(), request_timeout_seconds=1, daily_request_cap=100, cooldown_seconds=1800
+    )
+
+    def request(method, url, **kwargs):
+        calls.append((method, kwargs))
+        return responses.pop(0)
+
+    session.client = SimpleNamespace(
+        settings=settings,
+        request=request,
+        _rotate=lambda: None,
+        cooldown_left=lambda host: 0,
+        back_off=lambda *args: pytest.fail(str(args)),
+    )
+    session._count = lambda: counts.append(1)
+    monkeypatch.setattr(kad.time, "sleep", waits.append)
+
+    class Client:
+        def __init__(self, **kwargs):
+            pass
+
+        def get(self, url):
+            return request("GET", url)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(httpx, "Client", Client)
+    if kind == "search":
+        session.search("SIP", date(2026, 1, 1), date(2026, 1, 2))
+    elif kind == "docs":
+        session.docs(uid(1), uid(2))
+    else:
+        session.card_instances(uid(1))
+    assert len(calls) == 3
+    assert waits == [30, 60]
+    if kind == "card":
+        assert counts == [1, 1, 1]
+    else:
+        assert all(kwargs["return_503"] for _, kwargs in calls)
+
+
+def test_kad_503_exhaustion_and_retry_after_start_shared_cooldown(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from harvester import kad
+    from harvester.http import CourtOnCooldown
+
+    session = object.__new__(kad.KadSession)
+    backoffs, waits = [], []
+    session.client = SimpleNamespace(
+        cooldown_left=lambda host: 0,
+        settings=SimpleNamespace(cooldown_seconds=1800),
+        back_off=lambda *args: backoffs.append(args),
+    )
+    monkeypatch.setattr(kad.time, "sleep", waits.append)
+    calls = []
+
+    def unavailable():
+        calls.append(1)
+        return httpx.Response(503)
+
+    with pytest.raises(CourtOnCooldown):
+        session._retry_503(unavailable)
+    assert len(calls) == 3
+    assert waits == [30, 60]
+    assert backoffs == [(kad.HOST, 1800, "HTTP 503")]
+
+    waits.clear()
+    backoffs.clear()
+    with pytest.raises(CourtOnCooldown):
+        session._retry_503(lambda: httpx.Response(503, headers={"Retry-After": "3600"}))
+    assert waits == []
+    assert backoffs == [(kad.HOST, 3600, "HTTP 503")]
+
+
+def test_court_client_surfaces_503_once_with_headers_and_counts_each_attempt(monkeypatch) -> None:
+    from harvester import kad
+    from harvester.config import Settings
+    from harvester.http import CourtClient, DailyCapReached
+
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        return httpx.Response(503, headers={"Retry-After": "1"}, request=request)
+
+    settings = Settings(daily_request_cap=2)
+    client = CourtClient(
+        settings, bulk=False, client=httpx.Client(transport=httpx.MockTransport(handler))
+    )
+    client._requests_today = {}
+    client._cooldown_until = {}
+    monkeypatch.setattr(client, "_throttle", lambda host: None)
+    monkeypatch.setattr(kad.time, "sleep", lambda delay: None)
+    session = object.__new__(kad.KadSession)
+    session.client = client
+    session._refreshed = float("inf")
+
+    with pytest.raises(DailyCapReached):
+        session.docs(uid(1), uid(2))
+    assert len(calls) == 2
+    client.close()

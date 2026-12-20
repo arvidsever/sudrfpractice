@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 
 from .config import settings
@@ -47,6 +47,37 @@ class S3Store:
 
     def put_file(self, key: str, path: Path) -> None:
         self._client.upload_file(str(path), self.bucket, key)
+
+    def put_parts(self, key: str, chunks: Iterable[bytes]) -> int:
+        """Опубликовать объект после полного чтения источника и сверить размер."""
+        client = self._client
+        upload = client.create_multipart_upload(Bucket=self.bucket, Key=key)["UploadId"]
+        parts = []
+        size = 0
+        try:
+            for number, chunk in enumerate(chunks, 1):
+                if number > 10_000:
+                    raise ValueError("дамп превышает предел в 10 000 частей S3")
+                result = client.upload_part(
+                    Bucket=self.bucket, Key=key, UploadId=upload, PartNumber=number, Body=chunk
+                )
+                parts.append({"PartNumber": number, "ETag": result["ETag"]})
+                size += len(chunk)
+            if not parts:
+                raise ValueError("пустой дамп")
+            client.complete_multipart_upload(
+                Bucket=self.bucket, Key=key, UploadId=upload, MultipartUpload={"Parts": parts}
+            )
+        except BaseException:
+            try:
+                client.abort_multipart_upload(Bucket=self.bucket, Key=key, UploadId=upload)
+            except Exception:
+                log.exception("не удалось отменить загрузку %s (%s)", key, upload)
+            raise
+
+        if client.head_object(Bucket=self.bucket, Key=key)["ContentLength"] != size:
+            raise RuntimeError("размер выгруженного дампа не совпадает")
+        return size
 
     def get_file(self, key: str, path: Path) -> None:
         """Забрать объект на диск. Ради этого архив и заводился.

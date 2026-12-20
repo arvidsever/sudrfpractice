@@ -22,9 +22,8 @@ from __future__ import annotations
 
 import logging
 import subprocess
-import tempfile
+from collections.abc import Iterator
 from datetime import date
-from pathlib import Path
 
 from .config import Settings
 from .config import settings as default_settings
@@ -38,6 +37,7 @@ PREFIX = "dump/"
 #: Сколько дампов держать. Семь — это неделя ежедневных, чего хватает,
 #: чтобы заметить порчу данных и откатиться до неё.
 KEEP = 7
+_PART_SIZE = 16 * 1024 * 1024
 
 
 def _key(day: date) -> str:
@@ -70,6 +70,19 @@ def _connection_uri(url: str) -> str:
     return make_url(url).set(drivername="postgresql").render_as_string(hide_password=False)
 
 
+def _dump_parts(process: subprocess.Popen[bytes]) -> Iterator[bytes]:
+    assert process.stdout is not None
+    while chunk := process.stdout.read(_PART_SIZE):
+        yield chunk
+
+    # До проверки кода выхода нельзя завершать multipart: даже оборванный
+    # pg_dump оставляет в stdout заголовок и часть данных.
+    code = process.wait()
+    if code != 0:
+        # Строка подключения в process.args может содержать пароль.
+        raise subprocess.CalledProcessError(code, ["pg_dump"])
+
+
 def make_dump(
     store,
     *,
@@ -88,32 +101,18 @@ def make_dump(
         return None
 
     database = _database_name(settings.database_url)
-    # Рядом с сырьём, а не во временном каталоге по умолчанию: на сервере
-    # `/tmp` — это tmpfs, то есть оперативная память, и 11.09.2026 дамп
-    # перерос её (1,9 ГБ) на глазах. Четверо суток подряд выгрузка падала,
-    # а сырьё при этом уходило успешно — падал только дамп, после него.
-    # Диск, на котором лежит сырьё, по определению рассчитан на эти данные.
-    with tempfile.TemporaryDirectory(dir=settings.raw_root.parent) as workspace:
-        path = Path(workspace) / "praktika.dump"
-        log.info("снимаю дамп базы %s", database)
-        # -Fc: формат, который читает pg_restore выборочно, по таблицам.
-        # Плоский SQL пришлось бы накатывать целиком.
-        subprocess.run(
-            [
-                "pg_dump",
-                "-Fc",
-                "-Z6",
-                "-d",
-                _connection_uri(settings.database_url),
-                "-f",
-                str(path),
-            ],
-            check=True,
-        )
-        size_mb = path.stat().st_size / 1024**2
-        log.info("дамп %.0f МБ, выгружаю в %s", size_mb, key)
-        store.put_file(key, path)
+    log.info("снимаю дамп базы %s", database)
+    command = ["pg_dump", "-Fc", "-Z6", "-d", _connection_uri(settings.database_url)]
+    with subprocess.Popen(command, stdout=subprocess.PIPE) as process:
+        try:
+            size = store.put_parts(key, _dump_parts(process))
+        except BaseException:
+            if process.poll() is None:
+                process.kill()
+            process.wait()
+            raise
 
+    log.info("дамп %.0f МБ сохранён в %s", size / 1024**2, key)
     _prune(store, keep=keep)
     return key
 

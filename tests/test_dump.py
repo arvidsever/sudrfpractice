@@ -8,12 +8,14 @@
 
 from __future__ import annotations
 
+import io
+import subprocess
 from datetime import date
-from pathlib import Path
 
 import pytest
 
 from harvester.dump import _connection_uri, _database_name, make_dump
+from harvester.s3 import S3Store
 
 
 class _Bucket:
@@ -27,10 +29,12 @@ class _Bucket:
     def list_keys(self, prefix: str):
         return [k for k in self.keys if k.startswith(prefix)]
 
-    def put_file(self, key: str, path: Path) -> None:
-        assert path.exists(), "дамп должен существовать до выгрузки"
-        self.keys.append(key)
+    def put_parts(self, key: str, chunks) -> int:
+        contents = b"".join(chunks)
+        if key not in self.keys:
+            self.keys.append(key)
         self.dumped.append(key)
+        return len(contents)
 
     def delete(self, key: str) -> None:
         self.keys.remove(key)
@@ -38,14 +42,31 @@ class _Bucket:
 
 
 @pytest.fixture
-def no_pg_dump(monkeypatch, tmp_path):
+def no_pg_dump(monkeypatch):
     """Подменяет pg_dump: тест про логику ротации, а не про Postgres."""
 
-    def fake_run(command, **kwargs):
-        Path(command[command.index("-f") + 1]).write_bytes(b"dump")
-        return None
+    class Process:
+        code = 0
 
-    monkeypatch.setattr("harvester.dump.subprocess.run", fake_run)
+        def __init__(self, command, *, stdout):
+            assert "-Fc" in command
+            assert "-f" not in command
+            assert stdout == subprocess.PIPE
+            self.stdout = io.BytesIO(b"dump")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.stdout.close()
+
+        def wait(self):
+            return self.code
+
+        poll = wait
+
+    monkeypatch.setattr("harvester.dump.subprocess.Popen", Process)
+    return Process
 
 
 def test_todays_dump_is_not_taken_twice(no_pg_dump) -> None:
@@ -118,36 +139,62 @@ def test_socket_url_does_not_dump_the_wrong_database() -> None:
     )
 
 
-def test_dump_is_taken_on_the_data_disk(no_pg_dump, tmp_path) -> None:
-    """Дамп снимается рядом с сырьём, а не в каталоге по умолчанию.
+class _MultipartBucket(_Bucket):
+    put_parts = S3Store.put_parts
 
-    11.09.2026 выгрузка падала четверо суток подряд, и по журналу это
-    выглядело исправно: сырьё уходило в бакет, сообщение об успехе было,
-    а падал уже следующий шаг. На сервере `/tmp` — это tmpfs, то есть
-    оперативная память на 1,9 ГБ; дамп её перерос. Свежей копии базы
-    не было четыре дня, притом что `status` не жаловался ни на что.
+    def __init__(self, *, reported_size=4):
+        super().__init__(["dump/praktika-2026-08-19.dump"])
+        self.bucket = "private"
+        self._client = self
+        self.reported_size = reported_size
+        self.calls = []
 
-    Диск с сырьём рассчитан на эти объёмы по построению — там и место.
-    """
-    from harvester.config import Settings
+    def create_multipart_upload(self, **kwargs):
+        self.calls.append("create")
+        return {"UploadId": "upload"}
 
-    settings = Settings(raw_root=tmp_path / "данные" / "raw")
-    settings.raw_root.mkdir(parents=True)
-    seen: list[Path] = []
+    def upload_part(self, *, Body, PartNumber, **kwargs):
+        self.calls.append(("part", PartNumber, Body))
+        return {"ETag": f"etag-{PartNumber}"}
 
-    def remember(command, **kwargs):
-        target = Path(command[command.index("-f") + 1])
-        seen.append(target)
-        target.write_bytes(b"dump")
+    def complete_multipart_upload(self, *, Key, MultipartUpload, **kwargs):
+        self.calls.append("complete")
+        assert MultipartUpload["Parts"] == [
+            {"PartNumber": 1, "ETag": "etag-1"},
+            {"PartNumber": 2, "ETag": "etag-2"},
+        ]
+        self.keys.append(Key)
 
-    import harvester.dump
+    def abort_multipart_upload(self, **kwargs):
+        self.calls.append("abort")
 
-    original = harvester.dump.subprocess.run
-    harvester.dump.subprocess.run = remember
-    try:
-        make_dump(_Bucket(), settings=settings, today=date(2026, 9, 12))
-    finally:
-        harvester.dump.subprocess.run = original
+    def head_object(self, **kwargs):
+        self.calls.append("head")
+        return {"ContentLength": self.reported_size}
 
-    assert seen, "pg_dump должен быть вызван"
-    assert tmp_path / "данные" in seen[0].parents, f"дамп снят мимо диска с данными: {seen[0]}"
+
+@pytest.mark.parametrize("exit_code,reported_size", [(0, 4), (1, 4), (0, 3)])
+def test_streamed_dump_publishes_only_on_success_and_verifies_before_pruning(
+    no_pg_dump, monkeypatch, exit_code, reported_size
+) -> None:
+    monkeypatch.setattr("harvester.dump._PART_SIZE", 3)
+    no_pg_dump.code = exit_code
+    bucket = _MultipartBucket(reported_size=reported_size)
+    day = date(2026, 8, 20)
+    parts = ["create", ("part", 1, b"dum"), ("part", 2, b"p")]
+    if exit_code:
+        with pytest.raises(subprocess.CalledProcessError) as error:
+            make_dump(bucket, today=day, keep=1)
+        assert error.value.cmd == ["pg_dump"]
+        assert bucket.calls == [*parts, "abort"]
+        assert bucket.keys == ["dump/praktika-2026-08-19.dump"]
+        assert bucket.deleted == []
+    elif reported_size != 4:
+        with pytest.raises(RuntimeError, match="размер"):
+            make_dump(bucket, today=day, keep=1)
+        assert bucket.calls == [*parts, "complete", "head"]
+        assert bucket.deleted == []
+    else:
+        assert make_dump(bucket, today=day, keep=1) == "dump/praktika-2026-08-20.dump"
+        assert bucket.calls == [*parts, "complete", "head"]
+        assert bucket.deleted == ["dump/praktika-2026-08-19.dump"]

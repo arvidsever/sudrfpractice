@@ -234,3 +234,28 @@ def test_one_bad_card_does_not_kill_the_court(seeded, monkeypatch, case_card) ->
     assert result.cards == 0
     # Главное: свод вернулся, а не выбросил исключение наружу.
     assert result.remaining == 1, "дело осталось непрочитанным и будет взято снова"
+
+
+@pytest.mark.parametrize(
+    ("status", "html"),
+    [
+        (403, "<html>Forbidden</html>"),
+        (451, "<html>Unavailable</html>"),
+        (200, "<div id='error'>Введите проверочный код</div>"),
+        (200, "<div id='error'>Данных по запросу не обнаружено</div>"),
+        (200, "<html><body>Неизвестный ответ</body></html>"),
+        (200, "<table><tr><th>ДЕЛО</th></tr></table>"),
+    ],
+)
+def test_invalid_card_never_marks_fetched(seeded, monkeypatch, status, html):
+    payload = html.encode("cp1251")
+    monkeypatch.setattr(
+        "harvester.http.CourtClient.get",
+        lambda self, url, **_: Response(url=url, status_code=status, content=payload),
+    )
+    result = collect_cards("5kas.sudrf.ru", settings=seeded, bulk=False)
+    assert result.cards == 0
+    engine = create_engine(seeded.database_url)
+    with engine.connect() as connection:
+        assert connection.execute(select(case.c.card_fetched_at)).scalar_one() is None
+    engine.dispose()

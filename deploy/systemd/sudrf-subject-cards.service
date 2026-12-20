@@ -1,0 +1,12 @@
+[Unit]
+Description=Ограниченный сбор карточек судов субъектов
+After=sudrf-cards.service sudrf-catchup.service
+
+[Service]
+Type=oneshot
+User=sudrf
+WorkingDirectory=/srv/sudrfpractice
+ExecStart=/srv/sudrfpractice/.venv/bin/python /srv/sudrfpractice/scripts/subject_cards.py
+TimeoutStartSec=25min
+SuccessExitStatus=75
+StateDirectory=sudrf

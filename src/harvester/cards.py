@@ -150,10 +150,29 @@ def collect_cards(
                 continue
 
             html = response.text
-            if classify(html).verdict is Verdict.THROTTLED:
+            state = classify(html).verdict
+            if response.status_code in (403, 451) or state in (
+                Verdict.THROTTLED,
+                Verdict.CAPTCHA_GATE,
+                Verdict.NO_DATA,
+            ):
                 throttled = True
-                log.warning("суд ответил «Информация временно недоступна», свод остановлен")
+                log.warning(
+                    "%s: суд вернул отказ HTTP %s (%s), свод остановлен",
+                    court_domain,
+                    response.status_code,
+                    state.value,
+                )
                 break
+            if response.status_code != 200:
+                failed += 1
+                log.warning("%s: карточка вернула HTTP %s", court_domain, response.status_code)
+                continue
+            card = parse_card(html)
+            if not any(card.model_dump().values()):
+                failed += 1
+                log.warning("%s: ответ не содержит распознанных данных карточки", court_domain)
+                continue
 
             record = raw_store.save(
                 response.content,
@@ -162,8 +181,6 @@ def collect_cards(
                 http_status=response.status_code,
                 content_kind="card",
             )
-            card = parse_card(html)
-
             # Разбор и запись — тоже под присмотром, а не только сеть.
             # 04.09.2026 одна карточка с двадцатью знаками в колонке
             # `varchar(16)` уронила транзакцию, исключение вышло из потока

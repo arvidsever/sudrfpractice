@@ -70,7 +70,7 @@ def split_pending(engine: Engine, *, limit: int | None = None) -> int:
     with engine.begin() as connection:
         rows = connection.execute(
             sql("""
-                SELECT a.id, t.plain_text
+                SELECT a.id, t.plain_text, t.text_sha256
                 FROM act a JOIN act_text t ON t.act_id = a.id
                 WHERE NOT EXISTS (SELECT 1 FROM chunk c WHERE c.act_id = a.id)
                 LIMIT :limit
@@ -79,7 +79,10 @@ def split_pending(engine: Engine, *, limit: int | None = None) -> int:
         ).all()
 
         made = 0
-        for act_id, body in rows:
+        from .bodies import resolve_texts
+
+        for row, body in zip(rows, resolve_texts(rows), strict=True):
+            act_id = row.id
             for piece in chunk_act(body):
                 connection.execute(
                     sql("INSERT INTO chunk (act_id, ordinal, text) VALUES (:a, :o, :t)"),

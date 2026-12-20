@@ -18,11 +18,25 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field, replace
 from datetime import date
 from time import monotonic
 
-from sqlalchemy import Engine, Select, Text, and_, cast, func, literal_column, select, text
+from sqlalchemy import (
+    JSON,
+    Engine,
+    Select,
+    Text,
+    and_,
+    cast,
+    column,
+    func,
+    literal_column,
+    select,
+    text,
+    values,
+)
 from sqlalchemy.dialects.postgresql import ARRAY, array
 from sqlalchemy.exc import OperationalError
 
@@ -102,8 +116,7 @@ class Found:
 #: в индекс и молча уедет на перебор восьми гигабайт текста.
 REGCONFIG = literal_column("'russian'")
 
-#: Колонку `tsv` держит миграция, а не схема: это generated-колонка,
-#: и описывать её в двух местах — верный способ однажды разойтись.
+#: Триггер сохраняет позиции слов при переносе текста в S3.
 TSV = literal_column("act_text.tsv")
 
 
@@ -157,26 +170,70 @@ def _matching_acts(query: Query):
     )
 
 
-def _snippet(query: Query):
-    """Кусок текста вокруг совпадения — иначе непонятно, за что нашлось.
+log = logging.getLogger(__name__)
 
-    Считается только для показанных строк: это скалярный подзапрос
-    в списке выборки, а не в условии.
-    """
+
+def _headline(body, query: Query):
+    return func.ts_headline(
+        REGCONFIG,
+        body,
+        _tsquery(query.text),
+        "MaxFragments=1, MaxWords=30, MinWords=15, StartSel=«, StopSel=»",
+    )
+
+
+def _snippet_source(body, query: Query):
+    # Фрагмент и ключ выбираются вместе, чтобы взять один и тот же акт,
+    # когда в деле совпало сразу несколько актов.
+    return cast(
+        func.json_build_object(
+            "snippet", _headline(body.c.plain_text, query), "digest", body.c.text_sha256
+        ),
+        JSON,
+    )
+
+
+def _snippet(query: Query):
+    """Фрагмент или ключ совпавшего акта для каждой строки выдачи."""
     return (
-        select(
-            func.ts_headline(
-                REGCONFIG,
-                act_text.c.plain_text,
-                _tsquery(query.text),
-                "MaxFragments=1, MaxWords=30, MinWords=15, StartSel=«, StopSel=»",
-            )
-        )
+        select(_snippet_source(act_text, query))
         .select_from(act.join(act_text, act_text.c.act_id == act.c.id))
         .where(act.c.case_pk == case.c.id, *_act_matches(query))
         .limit(1)
         .scalar_subquery()
     )
+
+
+def _external_snippets(engine: Engine, rows: list[dict], query: Query) -> None:
+    references = []
+    for row in rows:
+        source = row.pop("_snippet_source") or {}
+        row["snippet"] = source.get("snippet")
+        references.append(source.get("digest") if row["snippet"] is None else None)
+    digests = {digest for digest in references if digest is not None}
+    if not digests:
+        return
+
+    from .text_store import text_store
+
+    try:
+        # Пока читаем объекты, соединение с базой свободно.
+        bodies = text_store().get_many(digests)
+    except Exception:  # noqa: BLE001 — сбой хранилища не отменяет выдачу поиска
+        log.exception("не удалось получить тексты для фрагментов поиска")
+        return
+    external = values(column("digest", Text), column("body", Text), name="external_texts").data(
+        list(bodies.items())
+    )
+    with engine.connect() as connection:
+        snippets = dict(
+            connection.execute(
+                select(external.c.digest, _headline(cast(external.c.body, Text), query))
+            ).all()
+        )
+    for row, digest in zip(rows, references, strict=True):
+        if digest is not None:
+            row["snippet"] = snippets[digest]
 
 
 def _narrow(statement: Select, query: Query) -> Select:
@@ -431,7 +488,7 @@ def run(engine: Engine, query: Query, *, with_facets: bool = False) -> Found:
             collected = connection.execute(select(func.count()).select_from(case)).scalar_one()
             collected_share = total / collected if collected else 0.0
 
-        columns = (*COLUMNS, _snippet(query).label("snippet")) if query.text else COLUMNS
+        columns = (*COLUMNS, _snippet(query).label("_snippet_source")) if query.text else COLUMNS
         if query.text and query.sort == "relevance":
             statement = _by_relevance(select(*columns), query)
             rows = [dict(row._mapping) for row in connection.execute(statement)]
@@ -451,6 +508,9 @@ def run(engine: Engine, query: Query, *, with_facets: bool = False) -> Found:
                         .limit(FACET_LIMIT)
                     ).all()
                 ]
+
+    if query.text:
+        _external_snippets(engine, rows, query)
 
     return Found(
         total=total,
@@ -572,14 +632,7 @@ def run_higher(engine: Engine, query: Query, domain: str) -> Found:
 
     columns = _higher_columns(spec)
     if query.text:
-        columns.append(
-            func.ts_headline(
-                REGCONFIG,
-                body.c.plain_text,
-                _tsquery(query.text),
-                "MaxFragments=1, MaxWords=30, MinWords=15, StartSel=«, StopSel=»",
-            ).label("snippet")
-        )
+        columns.append(_snippet_source(body, query).label("_snippet_source"))
     with engine.connect() as connection:
         total = connection.execute(narrow(select(func.count()).select_from(joined))).scalar_one()
         acts = connection.execute(select(func.count()).select_from(head)).scalar_one()
@@ -603,6 +656,8 @@ def run_higher(engine: Engine, query: Query, domain: str) -> Found:
                 .offset(query.offset)
             )
         ]
+    if query.text:
+        _external_snippets(engine, rows, query)
     return Found(
         total=total, rows=rows, collected_share=0.0, texts_share=texts / acts if acts else 0.0
     )
@@ -618,13 +673,31 @@ def higher_texts(engine: Engine, number: str, limit: int) -> list[dict]:
             found += [
                 _higher_row(domain, row)
                 for row in connection.execute(
-                    select(*_higher_columns(spec), body.c.plain_text)
+                    select(
+                        *_higher_columns(spec),
+                        body.c.plain_text,
+                        body.c.text_sha256.label("_text_sha256"),
+                    )
                     .select_from(head.join(body, body.c.pdf_id == head.c.pdf_id))
                     .where(head.c.number.ilike(f"%{number}%"))
                     .order_by(spec.decided.desc().nulls_last())
                     .limit(max(limit - len(found), 0))
                 )
             ]
+    digests = {
+        row.get("_text_sha256")
+        for row in found
+        if row.get("_text_sha256") and row["plain_text"] is None
+    }
+    if digests:
+        from .text_store import text_store
+
+        bodies = text_store().get_many(digests)
+        for row in found:
+            if row["plain_text"] is None and row.get("_text_sha256"):
+                row["plain_text"] = bodies[row["_text_sha256"]]
+    for row in found:
+        row.pop("_text_sha256", None)
     return found
 
 

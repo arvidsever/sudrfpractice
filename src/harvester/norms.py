@@ -125,7 +125,7 @@ def backfill(engine: Engine, *, batch: int = 2000, limit: int | None = None) -> 
     for source, (table, key) in SOURCES.items():
         pending = text(
             f"""
-            SELECT t.{key} AS doc_id, t.plain_text
+            SELECT t.{key} AS doc_id, t.plain_text, t.text_sha256
             FROM {table} t
             LEFT JOIN norm_ref n ON n.source = :source AND n.doc_id = t.{key}
             WHERE t.{key} > :after AND (n.doc_id IS NULL OR n.parser_version < :version)
@@ -142,6 +142,9 @@ def backfill(engine: Engine, *, batch: int = 2000, limit: int | None = None) -> 
                 ).all()
             if not rows:
                 break
+            from .bodies import resolve_texts
+
+            texts = resolve_texts(rows)
             after = rows[-1].doc_id
             with engine.begin() as connection:
                 connection.execute(
@@ -157,10 +160,10 @@ def backfill(engine: Engine, *, batch: int = 2000, limit: int | None = None) -> 
                         {
                             "source": source,
                             "doc_id": row.doc_id,
-                            "norms": extract(row.plain_text),
+                            "norms": extract(body),
                             "version": PARSER_VERSION,
                         }
-                        for row in rows
+                        for row, body in zip(rows, texts, strict=True)
                     ],
                 )
             result[source] += len(rows)

@@ -1,0 +1,13 @@
+[Unit]
+Description=Перенос проверенных текстов актов в S3
+After=network-online.target
+ConditionPathExists=/srv/sudrfpractice/src/harvester/offload.py
+
+[Service]
+Type=oneshot
+User=sudrf
+WorkingDirectory=/srv/sudrfpractice
+Nice=10
+MemoryMax=600M
+TimeoutStartSec=infinity
+ExecStart=/srv/sudrfpractice/.venv/bin/python -m harvester.offload --apply

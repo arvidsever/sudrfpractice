@@ -391,3 +391,54 @@ def test_date_order_pages_through_undecided_tail(db_settings) -> None:
         paged = [n for offset in range(0, len(whole), size) for n in numbers(offset, size)]
         assert paged == whole, size
     engine.dispose()
+
+
+def test_external_texts_preserve_search_and_headlines(db_settings, monkeypatch) -> None:
+    from hashlib import sha256
+    from types import SimpleNamespace
+
+    from sqlalchemy import select, update
+
+    from harvester import text_store
+    from harvester.db.schema import act_text, ksrf_decision_text, vsrf_act_text
+    from harvester.search import higher_texts, run_higher
+
+    engine = _seed(db_settings)
+    _seed_texts(engine)
+    _seed_higher(engine)
+    query = Query(text="неустойка", sort="relevance")
+    domains = ("www.vsrf.ru", "www.ksrf.ru")
+    local = run(engine, query)
+    higher_local = [run_higher(engine, query, domain) for domain in domains]
+    bodies = {}
+    calls = []
+
+    with engine.begin() as connection:
+        for table in (act_text, ksrf_decision_text, vsrf_act_text):
+            pk = next(iter(table.primary_key))
+            for doc_id, value in connection.execute(select(pk, table.c.plain_text)):
+                digest = sha256(value.encode()).hexdigest()
+                bodies[digest] = value
+                connection.execute(
+                    update(table).where(pk == doc_id).values(plain_text=None, text_sha256=digest)
+                )
+
+    def get_many(digests):
+        calls.append(set(digests))
+        return {key: bodies[key] for key in digests}
+
+    monkeypatch.setattr(text_store, "text_store", lambda: SimpleNamespace(get_many=get_many))
+
+    assert run(engine, query) == local
+    assert [run_higher(engine, query, domain) for domain in domains] == higher_local
+    assert higher_texts(engine, "57-П", 5)[0]["plain_text"] == "О соразмерности неустойки."
+    assert len(calls) == 4
+
+    def unavailable(digests):
+        raise OSError("проверочный отказ S3")
+
+    monkeypatch.setattr(text_store, "text_store", lambda: SimpleNamespace(get_many=unavailable))
+    partial = run(engine, query)
+    assert partial.total == local.total
+    assert partial.rows[0]["snippet"] is None
+    engine.dispose()

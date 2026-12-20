@@ -432,6 +432,8 @@ def create_app(
     @app.get("/api/act")
     def get_act(ref: str) -> dict:
         """Акт целиком по `ref` из выдачи: `c|<суд>|<номер>`, `v|<id>`, `k|<id>`."""
+        from ..bodies import resolve_texts
+
         kind, _, rest = ref.partition("|")
         if kind in ("v", "k") and rest.isdigit():
             domain = "www.vsrf.ru" if kind == "v" else "www.ksrf.ru"
@@ -444,6 +446,7 @@ def create_app(
                         spec.kind.label("kind"),
                         spec.about.label("about"),
                         spec.body.c.plain_text,
+                        spec.body.c.text_sha256,
                     )
                     .select_from(
                         spec.head.join(spec.body, spec.body.c.pdf_id == spec.head.c.pdf_id)
@@ -461,7 +464,7 @@ def create_app(
                 "outcome": row.kind,
                 "about": row.about,
                 "url": spec.url.format(rest),
-                "texts": [{"kind": row.kind, "text": row.plain_text}],
+                "texts": [{"kind": row.kind, "text": resolve_texts([row])[0]}],
                 "instances": instances(engine, uid_of_supreme_act(engine, int(rest)))
                 if kind == "v"
                 else [],
@@ -478,6 +481,7 @@ def create_app(
                         case.c.judicial_uid,
                         act.c.kind,
                         act_text.c.plain_text,
+                        act_text.c.text_sha256,
                     )
                     .select_from(
                         case.join(act, act.c.case_pk == case.c.id).join(
@@ -500,7 +504,10 @@ def create_app(
                 "outcome": first.result,
                 "judge": first.judge,
                 "url": first.card_url,
-                "texts": [{"kind": r.kind, "text": r.plain_text} for r in rows],
+                "texts": [
+                    {"kind": r.kind, "text": body}
+                    for r, body in zip(rows, resolve_texts(rows), strict=True)
+                ],
                 "instances": instances(engine, first.judicial_uid),
             }
         raise HTTPException(400, "ref не разобран")

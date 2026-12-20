@@ -1,0 +1,9 @@
+[Unit]
+Description=Раз в два часа переносить новые тексты в S3
+
+[Timer]
+OnActiveSec=2h
+OnUnitInactiveSec=2h
+
+[Install]
+WantedBy=timers.target

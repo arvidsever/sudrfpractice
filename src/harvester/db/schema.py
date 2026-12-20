@@ -136,9 +136,9 @@ act_text = Table(
     metadata,
     Column("act_id", BigInteger, ForeignKey("act.id", ondelete="CASCADE"), primary_key=True),
     Column("raw_page_id", BigInteger, ForeignKey("raw_page.id"), nullable=True),
-    Column("plain_text", Text, nullable=False),
-    # tsv — generated-колонка, создаётся миграцией: SQLAlchemy Computed с tsvector
-    # в alembic всё равно пишется руками, а держать её тут значило бы описать дважды.
+    Column("plain_text", Text),
+    Column("text_sha256", String(64)),
+    # Поисковый вектор поддерживает триггер из миграции 0019.
 )
 
 #: Индексы под фасеты поиска создаёт миграция 0007, и `CONCURRENTLY` —
@@ -290,8 +290,9 @@ vsrf_act_text = Table(
     Column("raw_page_id", BigInteger, ForeignKey("raw_page.id"), nullable=True),
     #: Пусто — у PDF нет текстового слоя (скан без распознавания): кандидат
     #: на распознавание потом, а не «акта нет».
-    Column("plain_text", Text, nullable=False),
-    # tsv — generated-колонка в миграции, как у act_text.
+    Column("plain_text", Text),
+    Column("text_sha256", String(64)),
+    # tsv — колонка, обновляемая триггером в миграции, как у act_text.
 )
 
 vsrf_claim = Table(
@@ -348,10 +349,11 @@ ksrf_decision_text = Table(
         autoincrement=False,
     ),
     Column("raw_page_id", BigInteger, ForeignKey("raw_page.id"), nullable=True),
-    Column("plain_text", Text, nullable=False),
+    Column("plain_text", Text),
+    Column("text_sha256", String(64)),
     #: Способ извлечения: 1 — обычный режим pypdf (рвёт слова), 2 — `layout`.
     Column("text_version", SmallInteger, nullable=False, server_default="1"),
-    # tsv — generated-колонка в миграции, как у act_text.
+    # tsv — колонка, обновляемая триггером в миграции, как у act_text.
 )
 
 
@@ -408,8 +410,9 @@ kad_doc_text = Table(
     metadata,
     Column("doc_id", Text, ForeignKey("kad_doc.doc_id", ondelete="CASCADE"), primary_key=True),
     Column("raw_page_id", BigInteger, ForeignKey("raw_page.id"), nullable=True),
-    Column("plain_text", Text, nullable=False),
-    # tsv — generated-колонка в миграции.
+    Column("plain_text", Text),
+    Column("text_sha256", String(64)),
+    # tsv — колонка, обновляемая триггером в миграции.
 )
 
 kad_window = Table(

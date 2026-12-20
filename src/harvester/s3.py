@@ -95,4 +95,6 @@ class S3Store:
     def delete(self, key: str) -> None:
         """Удалить объект. Нужен только для ротации дампов: сырьё
         не удаляется никогда — оно адресуется содержимым и дороже базы."""
+        if not key.startswith("dump/"):
+            raise ValueError("удаление разрешено только для ротации дампов")
         self._client.delete_object(Bucket=self.bucket, Key=key)

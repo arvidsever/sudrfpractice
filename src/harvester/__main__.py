@@ -516,6 +516,7 @@ def main(argv: list[str] | None = None) -> int:
                     case.c.card_url,
                     case.c.judicial_uid,
                     act_text.c.plain_text,
+                    act_text.c.text_sha256,
                 )
                 .select_from(
                     case.join(act, act.c.case_pk == case.c.id).join(
@@ -551,13 +552,15 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 1
 
-        for row in rows:
+        from .bodies import resolve_texts
+
+        for row, body in zip(rows, resolve_texts(rows), strict=True):
             print(f"{row.case_number}  {row.court_domain}  {row.decision_date or '—'}")
             print(f"{row.judge or '—'} · {row.result or '—'}")
             print(row.card_url or "")
             print()
             print_instances(row.judicial_uid)
-            print(row.plain_text)
+            print(body)
             print()
         for row in higher:
             print(f"{row['number']}  {row['court_domain']}  {row['decision_date'] or '—'}")

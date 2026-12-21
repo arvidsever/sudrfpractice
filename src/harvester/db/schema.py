@@ -36,6 +36,15 @@ from sqlalchemy.dialects.postgresql import ARRAY
 
 metadata = MetaData()
 
+search_coverage = Table(
+    "search_coverage",
+    metadata,
+    Column("id", Integer, primary_key=True),
+    Column("acts", BigInteger, nullable=False),
+    Column("texts", BigInteger, nullable=False),
+    Column("updated_at", DateTime(timezone=True), nullable=False),
+)
+
 court = Table(
     "court",
     metadata,

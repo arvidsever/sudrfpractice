@@ -228,7 +228,7 @@ def test_texts_share_is_reported_only_when_asked_about_texts(db_settings) -> Non
 
 
 def test_regional_index_does_not_dilute_texts_share(db_settings) -> None:
-    """Областные суды собираются индексом, без текстов. 09.11.2026 их
+    """Областные суды начинали собираться без текстов. 09.11.2026 их
     миллион актов стоял в знаменателе, и выдача писала «разобрано 63 %»
     при фактических 99,96 %."""
     from harvester.db.schema import act
@@ -248,6 +248,45 @@ def test_regional_index_does_not_dilute_texts_share(db_settings) -> None:
         connection.execute(insert(act).values(case_pk=case_pk, text_number=1))
 
     assert run(engine, Query(text="неустойка")).texts_share == 1.0
+    engine.dispose()
+
+
+def test_coverage_snapshot_shared_across_search_processes(db_settings) -> None:
+    """Региональный текст не подменяет недостающий кассационный."""
+    from sqlalchemy import select
+
+    from harvester.coverage import refresh
+    from harvester.db.schema import act, act_text
+    from harvester.directories import courts
+
+    engine = _seed(db_settings)
+    _seed_texts(engine)
+    regional = next(c.domain for c in courts() if c.level == "subject")
+    with engine.begin() as conn:
+        pk = conn.scalar(
+            insert(case)
+            .values(court_domain=regional, cartoteka_id="g2s", case_uid="obl", case_number="33-1")
+            .returning(case.c.id)
+        )
+        regional_id = conn.scalar(insert(act).values(case_pk=pk, text_number=1).returning(act.c.id))
+        conn.execute(insert(act_text).values(act_id=regional_id, plain_text="иной текст"))
+        kas = conn.scalar(select(case.c.id).where(case.c.case_uid == "uid-0"))
+        missing = conn.scalar(insert(act).values(case_pk=kas, text_number=2).returning(act.c.id))
+
+    query = Query(text="неустойка")
+    before = run(engine, query)
+    assert before.texts_share == len(TEXTS) / (len(TEXTS) + 1)
+    assert refresh(engine) == (len(TEXTS) + 1, len(TEXTS))
+    with engine.begin() as conn:
+        conn.execute(insert(act_text).values(act_id=missing, plain_text="иной текст"))
+
+    reader = create_engine(db_settings.database_url)
+    after = run(reader, query)
+    assert after.texts_share == before.texts_share
+    assert after.rows == before.rows
+    refresh(engine)
+    assert run(reader, query).texts_share == 1.0
+    reader.dispose()
     engine.dispose()
 
 

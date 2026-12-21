@@ -158,6 +158,7 @@ def db_settings(tmp_path, test_database_url: str):
         ksrf_decision_text,
         norm_ref,
         raw_page,
+        search_coverage,
         vsrf_act,
         vsrf_act_text,
         vsrf_claim,
@@ -168,6 +169,7 @@ def db_settings(tmp_path, test_database_url: str):
     engine = create_engine(settings.database_url)
     with engine.begin() as connection:
         for table in (
+            search_coverage,
             kad_doc_text,
             kad_doc,
             kad_case,

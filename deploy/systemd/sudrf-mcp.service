@@ -20,6 +20,10 @@ Restart=on-failure
 RestartSec=10
 MemoryMax=1G
 NoNewPrivileges=yes
+# В домашнем каталоге при ProtectSystem=strict кеш S3 недоступен для записи.
+CacheDirectory=sudrfpractice
+CacheDirectoryMode=0700
+Environment=HARVESTER_TEXT_CACHE=/var/cache/sudrfpractice/texts
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes

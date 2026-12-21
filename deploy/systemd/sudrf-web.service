@@ -12,8 +12,7 @@ WorkingDirectory=/srv/sudrfpractice
 EnvironmentFile=/etc/sudrf/web.env
 # Без хеша в файле сервис не запустится, а не откроется всем.
 Environment=SUDRF_WEB_REQUIRE_AUTH=1
-# Токены приложения Sudrf: SQLite в собственной папке сервиса, остальная
-# файловая система read-only (ProtectSystem=strict). Регистрация установок
+# Токены приложения Sudrf хранятся отдельно от кеша. Регистрация установок
 # из TestFlight включается в web.env строкой SUDRF_WEB_APP_REGISTRATION=1.
 StateDirectory=sudrf-web
 StateDirectoryMode=0700
@@ -29,6 +28,10 @@ Restart=on-failure
 RestartSec=10
 MemoryMax=1G
 NoNewPrivileges=yes
+# В домашнем каталоге при ProtectSystem=strict кеш S3 недоступен для записи.
+CacheDirectory=sudrfpractice
+CacheDirectoryMode=0700
+Environment=HARVESTER_TEXT_CACHE=/var/cache/sudrfpractice/texts
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes

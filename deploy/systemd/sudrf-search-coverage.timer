@@ -1,0 +1,9 @@
+[Unit]
+Description=Ежечасный пересчёт охвата полнотекстового поиска по СОЮ
+
+[Timer]
+OnCalendar=hourly
+Persistent=true
+
+[Install]
+WantedBy=timers.target

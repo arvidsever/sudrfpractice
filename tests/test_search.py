@@ -481,3 +481,38 @@ def test_external_texts_preserve_search_and_headlines(db_settings, monkeypatch) 
     assert partial.total == local.total
     assert partial.rows[0]["snippet"] is None
     engine.dispose()
+
+
+def test_relevance_ties_have_stable_window_and_result_order(db_settings, monkeypatch):
+    """При равных датах окно определяет ID акта, при равных датах и рангах — ID дела."""
+
+    from harvester import search
+    from harvester.db.schema import act, act_text
+
+    monkeypatch.setattr(search, "RANK_WINDOW", 2)
+    engine = create_engine(db_settings.database_url)
+    with engine.begin() as conn:
+        ids = []
+        for i in range(3):
+            case_id = conn.scalar(
+                insert(case)
+                .values(
+                    court_domain="5kas.sudrf.ru",
+                    cartoteka_id="g3",
+                    case_uid=f"tie-{i}",
+                    case_number=f"88-{i}/2026",
+                    decision_date=date(2026, 6, 1),
+                )
+                .returning(case.c.id)
+            )
+            ids.append(case_id)
+        # Обратный порядок вставки актов делает их id независимыми от id дел.
+        for case_id in reversed(ids):
+            act_id = conn.scalar(
+                insert(act).values(case_pk=case_id, text_number=1).returning(act.c.id)
+            )
+            conn.execute(insert(act_text).values(act_id=act_id, plain_text="цессия"))
+
+    found = run(engine, Query(text="цессия"))
+    assert [row["case_number"] for row in found.rows] == ["88-1/2026", "88-0/2026"]
+    engine.dispose()

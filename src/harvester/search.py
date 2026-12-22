@@ -307,7 +307,7 @@ def _by_relevance(statement: Select, query: Query) -> Select:
         # Без `NULLS LAST`: с ним индекс по дате не берётся (см. `_by_date`), и
         # планировщик собирает все совпавшие акты, чтобы выбрать свежие.
         # Нерассмотренные дела без даты в «самые свежие» и так не попадают.
-        .order_by(case.c.decision_date.desc())
+        .order_by(case.c.decision_date.desc(), act_text.c.act_id.desc())
         .limit(RANK_WINDOW)
         .subquery("recent")
     )
@@ -325,7 +325,7 @@ def _by_relevance(statement: Select, query: Query) -> Select:
     )
     return (
         statement.join(ranked, ranked.c.case_pk == case.c.id)
-        .order_by(ranked.c.rank.desc(), case.c.decision_date.desc().nulls_last())
+        .order_by(ranked.c.rank.desc(), case.c.decision_date.desc().nulls_last(), case.c.id.desc())
         .limit(query.limit)
         .offset(query.offset)
     )

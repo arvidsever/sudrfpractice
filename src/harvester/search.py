@@ -469,13 +469,13 @@ def run(engine: Engine, query: Query, *, with_facets: bool = False) -> Found:
 
         facets: dict[str, list[tuple[str, int]]] = {}
         if with_facets:
-            for name, column in FACET_COLUMNS.items():
+            for name, facet in FACET_COLUMNS.items():
                 facets[name] = [
                     (str(value), count)
                     for value, count in connection.execute(
-                        _narrow(select(column, func.count()), query)
-                        .where(column.is_not(None))
-                        .group_by(column)
+                        _narrow(select(facet, func.count()), query)
+                        .where(facet.is_not(None))
+                        .group_by(facet)
                         .order_by(func.count().desc())
                         .limit(FACET_LIMIT)
                     ).all()

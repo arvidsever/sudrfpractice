@@ -3,7 +3,7 @@ Description=Поднимать сбор карточек судов субъек
 
 [Timer]
 OnBootSec=15min
-OnUnitInactiveSec=30min
+OnUnitInactiveSec=15min
 AccuracySec=1min
 
 [Install]

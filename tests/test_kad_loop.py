@@ -23,7 +23,8 @@ def test_cycle_runs_independent_stages_with_shared_pause(monkeypatch):
     kad_loop.run_cycle(settings)
 
     assert [call["only"] for call in calls] == ["texts", "search", "docs"]
-    assert all(call["max_hours"] == 2 and call["settings"] is settings for call in calls)
+    assert [call["max_hours"] for call in calls] == [2.5, 1, 2.5]
+    assert all(call["settings"] is settings for call in calls)
     assert sleeps == [6, 6, 3 * 3600]
 
 

@@ -196,7 +196,7 @@ class FakeSession:
             for i in range(self.cases[d])
         ]
         chunk = rows[(page_number - 1) * 25 : page_number * 25]
-        return _Response(page(len(rows) if court == "FASMO" else 0, chunk))
+        return _Response(page(len(rows), chunk) if court == "FASMO" else page(0, []))
 
 
 def test_window_over_the_cap_is_split_and_closed(db_settings, tmp_path) -> None:
@@ -904,3 +904,99 @@ def test_court_client_surfaces_503_once_with_headers_and_counts_each_attempt(mon
         session.docs(uid(1), uid(2))
     assert len(calls) == 2
     client.close()
+
+
+def test_recent_windows_all_courts_before_oldest_recounts(db_settings, tmp_path, monkeypatch):
+    from datetime import UTC, datetime, timedelta
+
+    from harvester import kad
+    from harvester.db.schema import kad_window
+    from harvester.raw import RawStore
+
+    monkeypatch.setattr(kad, "COURTS", ("FASMO", "SIP"))
+    engine = create_engine(db_settings.database_url)
+    with engine.begin() as conn:
+        for court, age in (("FASMO", 8), ("SIP", 9)):
+            conn.execute(
+                kad_window.insert().values(
+                    court_tag=court,
+                    window_from=date(2026, 1, 1),
+                    window_to=date(2026, 1, 31),
+                    total=0,
+                    done_at=datetime.now(UTC) - timedelta(days=age),
+                )
+            )
+        conn.execute(
+            kad_window.insert().values(
+                court_tag="SIP", window_from=date(2026, 2, 1), window_to=date(2026, 2, 27), total=0
+            )
+        )
+
+    calls = []
+
+    class Tracked(FakeSession):
+        def search(self, court, start, end, page_number=1):
+            calls.append((court, start.month))
+            return super().search(court, start, end, page_number)
+
+    session = Tracked({date(2026, 2, 5): 1})
+    store = RawStore(tmp_path)
+    args = dict(start=date(2026, 1, 1), today=date(2026, 2, 28))
+    assert sweep_search(session, engine, store, **args) == 1
+    assert set(calls[:2]) == {("SIP", 2), ("FASMO", 2)}
+    assert calls[2:] == [("SIP", 1), ("FASMO", 1)]
+    calls.clear()
+    assert sweep_search(session, engine, store, **args) == 0
+    assert not calls
+    engine.dispose()
+
+
+def test_changed_window_reuses_first_page_and_counts_only_inserted(
+    db_settings, tmp_path, monkeypatch
+):
+    from datetime import UTC, datetime, timedelta
+
+    from harvester import kad
+    from harvester.db.schema import kad_window
+    from harvester.raw import RawStore
+
+    monkeypatch.setattr(kad, "COURTS", ("FASMO",))
+    engine = create_engine(db_settings.database_url)
+    session = FakeSession({date(2026, 1, 5): 1})
+    store = RawStore(tmp_path)
+    args = dict(start=date(2026, 1, 1), today=date(2026, 1, 31))
+    assert sweep_search(session, engine, store, **args) == 1
+    with engine.begin() as conn:
+        conn.execute(
+            kad_window.update().values(total=0, done_at=datetime.now(UTC) - timedelta(days=8))
+        )
+    before = session.asked
+    assert sweep_search(session, engine, store, **args) == 0
+    assert session.asked - before == 1
+    engine.dispose()
+
+
+def test_failed_window_fetch_does_not_split(db_settings, tmp_path, monkeypatch):
+    from harvester import kad
+    from harvester.raw import RawStore
+
+    monkeypatch.setattr(kad, "COURTS", ("FASMO",))
+    monkeypatch.setattr(kad.time, "sleep", lambda _: None)
+    engine = create_engine(db_settings.database_url)
+
+    class Unavailable:
+        calls = 0
+
+        def search(self, *args):
+            self.calls += 1
+            raise TimeoutError("offline")
+
+    session = Unavailable()
+    assert (
+        sweep_search(
+            session, engine, RawStore(tmp_path), start=date(2026, 1, 1), today=date(2026, 1, 31)
+        )
+        == 0
+    )
+    assert session.calls == len(kad._TRANSIENT_BACKOFF) + 1
+    engine.dispose()

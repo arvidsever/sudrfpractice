@@ -735,9 +735,12 @@ def _search_with_retry(session, court, start, end, page=1):
     return None
 
 
-def _collect(session, engine, store, court, start, end) -> tuple[dict[str, CaseRow], int | None]:
+def _collect(
+    session, engine, store, court, start, end, response=None
+) -> tuple[dict[str, CaseRow], int | None]:
     rows: dict[str, CaseRow] = {}
-    response = _search_with_retry(session, court, start, end)
+    if response is None:
+        response = _search_with_retry(session, court, start, end)
     if response is None:
         log.warning("%s %s—%s: выдача не получена, окно пропущено", court, start, end)
         return {}, None
@@ -750,16 +753,20 @@ def _collect(session, engine, store, court, start, end) -> tuple[dict[str, CaseR
         response = _search_with_retry(session, court, start, end, page)
         if response is None:
             log.warning("%s %s—%s стр. %d: пропущена", court, start, end, page)
-            continue
+            return rows, None
         _save_raw(engine, store, response.url, response.content, "kad_search")
         rows.update({r.case_id: r for r in parse_search(response.text)[0]})
     return rows, total
 
 
-def _closed(session, engine, store, court, start, end) -> tuple[dict[str, CaseRow], int, bool]:
+def _closed(
+    session, engine, store, court, start, end, response=None
+) -> tuple[dict[str, CaseRow], int, bool]:
     """Окно, сверенное со счётчиком. Больше тысячи дел или не сошлось — пополам."""
-    rows, total = _collect(session, engine, store, court, start, end)
-    if total is not None and total <= SEARCH_CAP and len(rows) == total:
+    rows, total = _collect(session, engine, store, court, start, end, response)
+    if total is None:
+        return rows, 0, False
+    if total <= SEARCH_CAP and len(rows) == total:
         return rows, total, True
     if start >= end:
         return rows, total or len(rows), False
@@ -769,9 +776,9 @@ def _closed(session, engine, store, court, start, end) -> tuple[dict[str, CaseRo
     return {**left, **right}, lt + rt, lok and rok
 
 
-def _store_cases(engine: Engine, court: str, rows: list[CaseRow]) -> None:
+def _store_cases(engine: Engine, court: str, rows: list[CaseRow]) -> int:
     if not rows:
-        return
+        return 0
     statement = insert(kad_case).values(
         [
             {
@@ -786,7 +793,13 @@ def _store_cases(engine: Engine, court: str, rows: list[CaseRow]) -> None:
         ]
     )
     with engine.begin() as connection:
-        connection.execute(statement.on_conflict_do_nothing(index_elements=["case_id"]))
+        return len(
+            connection.execute(
+                statement.on_conflict_do_nothing(index_elements=["case_id"]).returning(
+                    kad_case.c.case_id
+                )
+            ).all()
+        )
 
 
 def sweep_search(
@@ -802,57 +815,70 @@ def sweep_search(
     в `RECOUNT_DAYS` одним запросом счётчика: вырос — собирается заново."""
     today = today or date.today()
     stale = datetime.now(UTC) - timedelta(days=RECOUNT_DAYS)
-    stored = 0
+    stored = checked = 0
+    with engine.connect() as connection:
+        known_windows = {
+            (row.court_tag, row.window_from): row for row in connection.execute(select(kad_window))
+        }
+    # Сначала свежие месяцы всех судов, затем самые давние сверки.
+    # Иначе начало архива одного суда может занять всё время этапа.
+    windows = []
     for court in COURTS:
-        with engine.connect() as connection:
-            done = {
-                row.window_from: row
-                for row in connection.execute(
-                    select(kad_window).where(kad_window.c.court_tag == court)
-                )
-            }
         for start_day, end_day in months(start, today):
-            if until is not None and time.monotonic() > until:
-                return stored
-            known = done.get(start_day)
-            if known is not None and known.window_to == end_day:
-                if known.done_at > stale:
-                    continue
-                _, total = parse_search(session.search(court, start_day, end_day).text)
-                if total == known.total:
-                    with engine.begin() as connection:
-                        connection.execute(
-                            update(kad_window)
-                            .where(
-                                kad_window.c.court_tag == court,
-                                kad_window.c.window_from == start_day,
-                            )
-                            .values(done_at=func.now())
-                        )
-                    continue
-            rows, total, ok = _closed(session, engine, store, court, start_day, end_day)
-            _store_cases(engine, court, list(rows.values()))
-            stored += len(rows)
-            log.info(
-                "%s %s—%s: %d дел из %s%s",
-                court,
-                start_day,
-                end_day,
-                len(rows),
-                total,
-                "" if ok else " — окно не закрыто",
-            )
-            if ok:
-                statement = insert(kad_window).values(
-                    court_tag=court, window_from=start_day, window_to=end_day, total=total
-                )
+            known = known_windows.get((court, start_day))
+            if known is None or known.window_to != end_day:
+                windows.append((0, -start_day.toordinal(), court, start_day, end_day, known))
+            elif known.done_at <= stale:
+                windows.append((1, known.done_at.timestamp(), court, start_day, end_day, known))
+    for _, _, court, start_day, end_day, known in sorted(windows):
+        if until is not None and time.monotonic() > until:
+            break
+        response = None
+        if known is not None and known.window_to == end_day:
+            response = _search_with_retry(session, court, start_day, end_day)
+            if response is None:
+                continue
+            _, total = parse_search(response.text)
+            if total is None:
+                _save_raw(engine, store, response.url, response.content, "kad_search")
+                continue
+            if total == known.total:
+                _save_raw(engine, store, response.url, response.content, "kad_search")
                 with engine.begin() as connection:
                     connection.execute(
-                        statement.on_conflict_do_update(
-                            index_elements=["court_tag", "window_from"],
-                            set_={"window_to": end_day, "total": total, "done_at": func.now()},
+                        update(kad_window)
+                        .where(
+                            kad_window.c.court_tag == court, kad_window.c.window_from == start_day
                         )
+                        .values(done_at=func.now())
                     )
+                checked += 1
+                continue
+        rows, total, ok = _closed(session, engine, store, court, start_day, end_day, response)
+        new = _store_cases(engine, court, list(rows.values()))
+        stored += new
+        log.info(
+            "%s %s—%s: %d дел из %s, новых %d%s",
+            court,
+            start_day,
+            end_day,
+            len(rows),
+            total,
+            new,
+            "" if ok else " — окно не закрыто",
+        )
+        if ok:
+            statement = insert(kad_window).values(
+                court_tag=court, window_from=start_day, window_to=end_day, total=total
+            )
+            with engine.begin() as connection:
+                connection.execute(
+                    statement.on_conflict_do_update(
+                        index_elements=["court_tag", "window_from"],
+                        set_={"window_to": end_day, "total": total, "done_at": func.now()},
+                    )
+                )
+    log.info("КАД: сверено неизменившихся окон %d, новых дел %d", checked, stored)
     return stored
 
 
@@ -922,7 +948,7 @@ def fetch_docs(session, engine: Engine, *, until: float | None = None, chunk: in
         .where(kad_doc.c.case_id == kad_case.c.case_id, kad_doc.c.finish_instance)
         .exists()
     )
-    stored = 0
+    stored = cards = 0
     unavailable_cards: set[str] = set()
     consecutive_unavailable = 0
     while True:
@@ -942,9 +968,10 @@ def fetch_docs(session, engine: Engine, *, until: float | None = None, chunk: in
                 .limit(chunk)
             ).all()
         if not pending:
-            return stored
+            break
         for row in pending:
             if until is not None and time.monotonic() > until:
+                log.info("КАД: обработано карточек %d, документов %d", cards, stored)
                 return stored
             try:
                 instances = session.card_instances(row.case_id)
@@ -990,6 +1017,10 @@ def fetch_docs(session, engine: Engine, *, until: float | None = None, chunk: in
                     .where(kad_case.c.case_id == row.case_id)
                     .values(docs_fetched_at=func.now())
                 )
+
+            cards += 1
+    log.info("КАД: обработано карточек %d, документов %d", cards, stored)
+    return stored
 
 
 # --- тексты ----------------------------------------------------------------

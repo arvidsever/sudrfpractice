@@ -404,7 +404,7 @@ def main(argv: list[str] | None = None) -> int:
         except RuntimeError as exc:
             print(f"КАД: сбой соединения, прогон остановлен: {exc}")
             return 1
-        print(f"дел {result['search']}, актов {result['docs']}, текстов {result['texts']}")
+        print(f"новых дел {result['search']}, актов {result['docs']}, текстов {result['texts']}")
         return 0
 
     if args.command == "ksrf":

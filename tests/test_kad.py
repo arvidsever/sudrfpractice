@@ -1017,7 +1017,7 @@ def _refresh_http_session(outcomes):
     session = object.__new__(kad.KadSession)
     session._playwright_error = BrowserError
     session._playwright_timeout = BrowserTimeout
-    session._refreshed = 0
+    session._refreshed = float("-inf")
     events, counts, waits, backoffs, urls = [], [], [], [], []
     session._count = lambda: counts.append(1)
     session.client = SimpleNamespace(

@@ -238,6 +238,27 @@ def _blocked(status: int, text: str) -> bool:
     return status == 451 or "Доступ заблокирован" in text
 
 
+def _retry_after(response) -> float:
+    from email.utils import parsedate_to_datetime
+
+    raw = response.headers.get("retry-after") or response.headers.get("Retry-After")
+    if not raw:
+        return 0
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        try:
+            return max(0.0, (parsedate_to_datetime(raw) - datetime.now(UTC)).total_seconds())
+        except (TypeError, ValueError, OverflowError):
+            return 0
+
+
+def _refresh_refused(response) -> bool:
+    return response.status in (401, 403, 429, 451) or (
+        response.status >= 500 and _retry_after(response) > 30
+    )
+
+
 @dataclass(slots=True)
 class _PdfAttempt:
     pdf: bytes | None = None
@@ -249,6 +270,7 @@ class KadSession:
     """Браузер для cookie и PDF, `CourtClient` для остального."""
 
     def __init__(self, settings: Settings | None = None) -> None:
+        from playwright.sync_api import Error as PlaywrightError
         from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
         from playwright.sync_api import sync_playwright
 
@@ -257,6 +279,7 @@ class KadSession:
         settings = (settings or default_settings).model_copy(
             update={"min_delay_seconds": PAUSE_SECONDS, "global_min_delay_seconds": PAUSE_SECONDS}
         )
+        self._playwright_error = PlaywrightError
         self._playwright_timeout = PlaywrightTimeoutError
         #: Cookie проверки держим сами: при блокировке адреса клиент
         #: пересобирается под новый адрес выхода, а cookie это пережить
@@ -392,13 +415,16 @@ class KadSession:
         управляли; мгновенный клик сразу после загрузки — признак скрипта.
         """
 
-        class RefreshTimeout(Exception):
+        class RefreshFailure(Exception):
             pass
 
         refusals = []
 
         def observe(response):
-            if response.url.startswith(BASE + "/") and response.status in (429, 451):
+            if response.url.startswith(BASE + "/") and (
+                response.status in (429, 451)
+                or (response.url == BASE + "/" and _refresh_refused(response))
+            ):
                 refusals.append(response)
 
         def check(response=None, *, inspect_page=True):
@@ -406,12 +432,19 @@ class KadSession:
                 refusals[0] if refusals else response, inspect_page=inspect_page
             )
 
-        def step(call):
+        def step(call, *, navigation=False):
             try:
                 return call()
             except self._playwright_timeout as exc:
                 check()
-                raise RefreshTimeout from exc
+                raise RefreshFailure("тайм-аут") from exc
+            except self._playwright_error as exc:
+                # Chromium иногда прерывает goto до возврата объекта Response.
+                # Сначала учитываем отказ, который мог прийти через событие.
+                check()
+                if not navigation or "net::ERR_HTTP_RESPONSE_CODE_FAILURE" not in str(exc):
+                    raise
+                raise RefreshFailure("ERR_HTTP_RESPONSE_CODE_FAILURE") from exc
 
         self._page.on("response", observe)
         try:
@@ -421,31 +454,36 @@ class KadSession:
                     response = step(
                         lambda: self._page.goto(
                             BASE + "/", wait_until="domcontentloaded", timeout=60000
-                        )
+                        ),
+                        navigation=True,
                     )
                     check(response)
+                    if response is not None and response.status == 503:
+                        raise RefreshFailure("HTTP 503")
                     self._refresh_form(step, check)
                     return
-                except RefreshTimeout as exc:
+                except RefreshFailure as exc:
                     if attempt:
                         self.client.back_off(
                             HOST,
                             self.client.settings.cooldown_seconds,
-                            "тайм-аут обновления cookie",
+                            f"сбой обновления cookie ({exc})",
                         )
                         raise CourtOnCooldown(
-                            f"{HOST}: повторный тайм-аут обновления cookie"
+                            f"{HOST}: повторный сбой обновления cookie ({exc})"
                         ) from exc
-                    log.warning("КАД: тайм-аут обновления cookie, повтор через 30 секунд")
+                    log.warning("КАД: сбой обновления cookie (%s), повтор через 30 секунд", exc)
                     self._page.wait_for_timeout(30000)
                     check()
         finally:
             self._page.remove_listener("response", observe)
 
     def _check_refresh_denial(self, response, *, inspect_page: bool) -> None:
-        if response is not None and response.status in (429, 451):
+        if response is not None and _refresh_refused(response):
             self.client.back_off(
-                HOST, _cooldown_after_429(response, self.client.settings), f"HTTP {response.status}"
+                HOST,
+                max(self.client.settings.cooldown_seconds, _retry_after(response)),
+                f"HTTP {response.status}",
             )
             raise CourtOnCooldown(f"{HOST}: HTTP {response.status}, отступаем")
         if not inspect_page:
@@ -502,18 +540,7 @@ class KadSession:
                 return response
             if self.client.cooldown_left(HOST) > 0:
                 raise CourtOnCooldown(f"{HOST}: общая пауза после HTTP 503")
-            raw = response.headers.get("retry-after") or response.headers.get("Retry-After")
-            try:
-                requested = max(0, int(raw)) if raw else 0
-            except ValueError:
-                from email.utils import parsedate_to_datetime
-
-                try:
-                    requested = max(
-                        0.0, (parsedate_to_datetime(raw) - datetime.now(UTC)).total_seconds()
-                    )
-                except (TypeError, ValueError, OverflowError):
-                    requested = 0.0
+            requested = _retry_after(response)
             if attempt == 2 or requested > (30, 60)[attempt]:
                 self.client.back_off(
                     HOST, max(requested, self.client.settings.cooldown_seconds), "HTTP 503"

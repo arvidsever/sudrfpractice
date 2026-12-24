@@ -1000,3 +1000,120 @@ def test_failed_window_fetch_does_not_split(db_settings, tmp_path, monkeypatch):
     )
     assert session.calls == len(kad._TRANSIENT_BACKOFF) + 1
     engine.dispose()
+
+
+def _refresh_http_session(outcomes):
+    """Браузер повторяет только навигации и сохраняет полученные ответы."""
+    from types import SimpleNamespace
+
+    from harvester import kad
+
+    class BrowserError(Exception):
+        pass
+
+    class BrowserTimeout(BrowserError):
+        pass
+
+    session = object.__new__(kad.KadSession)
+    session._playwright_error = BrowserError
+    session._playwright_timeout = BrowserTimeout
+    session._refreshed = 0
+    events, counts, waits, backoffs, urls = [], [], [], [], []
+    session._count = lambda: counts.append(1)
+    session.client = SimpleNamespace(
+        settings=SimpleNamespace(cooldown_seconds=60),
+        back_off=lambda *args: backoffs.append(args),
+        cooldown_left=lambda _: 0,
+    )
+    callbacks = []
+
+    def goto(url, **kwargs):
+        urls.append(url)
+        if "/Document/Pdf/" in url:
+            session._pdf_state.pdf = b"PDF"
+            return None
+        outcome = outcomes.pop(0)
+        if isinstance(outcome, tuple):
+            response = SimpleNamespace(url=kad.BASE + "/", status=outcome[0], headers=outcome[1])
+            callbacks[0](response)
+            raise BrowserError("net::ERR_HTTP_RESPONSE_CODE_FAILURE")
+        if isinstance(outcome, Exception):
+            raise outcome
+        return SimpleNamespace(status=outcome, headers={})
+
+    def form(step, check):
+        events.append("form")
+        session._refreshed = float("inf")
+
+    session._refresh_form = form
+    session._page = SimpleNamespace(
+        on=lambda event, callback: callbacks.append(callback),
+        remove_listener=lambda event, callback: callbacks.remove(callback),
+        goto=goto,
+        content=lambda: "",
+        wait_for_timeout=waits.append,
+    )
+    return session, BrowserError, counts, waits, backoffs, urls, events
+
+
+def test_refresh_http_failure_retries_then_resumes_same_pdf():
+    from harvester import kad
+
+    outcomes = [None, 200]
+    session, Error, counts, waits, backoffs, urls, events = _refresh_http_session(outcomes)
+    outcomes[0] = Error("Page.goto: net::ERR_HTTP_RESPONSE_CODE_FAILURE")
+    assert session.pdf("case", "document", "file.pdf") == b"PDF"
+    assert counts == [1, 1, 1]
+    assert waits == [30000]
+    assert backoffs == []
+    assert events == ["form"]
+    assert urls[-1] == f"{kad.BASE}/Document/Pdf/case/document/file.pdf?isAddStamp=True"
+
+
+def test_refresh_http_failure_twice_starts_cooldown():
+    from harvester import kad
+
+    outcomes = [None, None]
+    session, Error, counts, waits, backoffs, urls, events = _refresh_http_session(outcomes)
+    outcomes[:] = [Error("net::ERR_HTTP_RESPONSE_CODE_FAILURE")] * 2
+    with pytest.raises(kad.CourtOnCooldown):
+        session.refresh()
+    assert len(counts) == 2
+    assert waits == [30000]
+    assert len(backoffs) == 1
+    assert events == []
+
+
+@pytest.mark.parametrize("status", [401, 403, 429, 451, 503])
+def test_refresh_http_failure_with_refusal_does_not_retry(status):
+    from harvester import kad
+
+    session, _, counts, waits, backoffs, _, events = _refresh_http_session(
+        [(status, {"retry-after": "600"})]
+    )
+    with pytest.raises(kad.CourtOnCooldown):
+        session.refresh()
+    assert counts == [1]
+    assert waits == []
+    assert backoffs == [(kad.HOST, 600, f"HTTP {status}")]
+    assert events == []
+
+
+def test_refresh_unrelated_browser_error_propagates():
+    outcomes = [None]
+    session, Error, counts, waits, backoffs, _, _ = _refresh_http_session(outcomes)
+    outcomes[0] = Error("browser closed")
+    with pytest.raises(Error, match="browser closed"):
+        session.refresh()
+    assert counts == [1]
+    assert waits == []
+    assert backoffs == []
+
+
+def test_refresh_returned_503_retries_before_form():
+    session, _, counts, waits, backoffs, _, events = _refresh_http_session([503, 200])
+    session.refresh()
+    assert counts == [1, 1]
+    assert waits == [30000]
+    assert backoffs == []
+    assert events == ["form"]

@@ -208,3 +208,50 @@ def test_deferred_window_is_not_recorded_as_short(db_settings, monkeypatch) -> N
     engine.dispose()
 
     assert status == "deferred", "отложенное окно не недосбор"
+
+
+def test_http_error_is_not_a_valid_listing(db_settings, monkeypatch, listing_acts):
+    monkeypatch.setattr(
+        "harvester.http.CourtClient.get",
+        lambda self, url, **_: Response(url, 403, listing_acts.encode("cp1251", errors="replace")),
+    )
+    result = _harvest(db_settings, max_pages=1)
+    assert result.status == "failed"
+    assert result.cases == 0
+    assert "403" in result.note
+
+
+def test_empty_second_page_is_short(db_settings, monkeypatch, listing_acts, listing_bad_new):
+    pages = iter([listing_acts, listing_bad_new])
+    monkeypatch.setattr(
+        "harvester.http.CourtClient.get",
+        lambda self, url, **_: Response(url, 200, next(pages).encode("cp1251", errors="replace")),
+    )
+    result = _harvest(db_settings)
+    assert result.status == "short"
+    assert result.cases == 25
+
+
+@pytest.mark.parametrize(
+    ("fixture_name", "verdict"),
+    [
+        ("ksoyu_krd_ambiguous", "captcha_unconfirmed"),
+        ("ksoyu_jrs_database_error", "portal_error"),
+        ("ksoyu_uln_query_output", "portal_error"),
+    ],
+)
+def test_portal_diagnostic_stops_collection(db_settings, monkeypatch, fixture_name, verdict):
+    from pathlib import Path
+    from unittest.mock import Mock
+
+    html = (Path(__file__).parent / "fixtures" / f"{fixture_name}.html").read_text(encoding="utf-8")
+    get = Mock(return_value=Response("https://2kas.sudrf.ru/", 200, html.encode("cp1251")))
+    pause = Mock()
+    monkeypatch.setattr("harvester.http.CourtClient.get", get)
+    monkeypatch.setattr("harvester.http.CourtClient.back_off", pause)
+    result = _harvest(db_settings)
+    assert result.status == "failed"
+    assert result.cases == 0
+    assert verdict in result.note
+    get.assert_called_once()
+    pause.assert_called_once_with("2kas.sudrf.ru", db_settings.cooldown_seconds, result.note)

@@ -154,6 +154,8 @@ def collect_cards(
             if response.status_code in (403, 451) or state in (
                 Verdict.THROTTLED,
                 Verdict.CAPTCHA_GATE,
+                Verdict.CAPTCHA_UNCONFIRMED,
+                Verdict.PORTAL_ERROR,
                 Verdict.NO_DATA,
             ):
                 throttled = True

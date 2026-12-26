@@ -607,22 +607,27 @@ class CourtClient:
         form = self.get(self.captcha_form_url(url))
         challenge = extract_challenge(form.text)
         if challenge is None:
-            log.warning("%s: в форме нет капчи, хотя выдача её требует", host)
+            log.warning("%s: в форме нет капчи, исходный ответ %s", host, verdict.value)
             return response
 
         readings = solver.read(challenge, limit=attempts)
-        for number, (text, likelihood) in enumerate(readings, start=1):
+        for text, likelihood in readings:
             candidate = with_captcha(url, text, challenge.captchaid)
             response = self.get(candidate, arm_back_off=arm_back_off)
-            if classify(response.text).verdict is not Verdict.CAPTCHA_GATE:
-                solver.accept(host, challenge, text)
-                log.info(
-                    "%s: капча пройдена прочтением %s (вариант %d из %d)",
-                    host,
-                    text,
-                    number,
-                    len(readings),
-                )
+            state = classify(response.text)
+            if response.status_code != 200 or state.verdict is not Verdict.CAPTCHA_GATE:
+                # Отсутствие повторного запроса кода не подтверждает выдачу.
+                # Полноту проверяет harvest_listing после разбора всех страниц.
+                if response.status_code == 200 and state.is_listing and state.total:
+                    solver.accept(host, challenge, text)
+                    log.info("%s: после капчи получена таблица, счётчик %d", host, state.total)
+                else:
+                    log.warning(
+                        "%s: выдача после капчи не подтверждена, HTTP %d, %s",
+                        host,
+                        response.status_code,
+                        state.verdict.value,
+                    )
                 return response
             log.info("%s: прочтение %s не подошло (правдоподобие %.3f)", host, text, likelihood)
 

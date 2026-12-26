@@ -159,3 +159,62 @@ def test_captcha_is_the_image_next_to_its_field_not_the_first_on_the_page() -> N
     assert challenge is not None
     assert challenge.png.startswith(b"\x89PNG"), "взят баннер, а не капча"
     assert challenge.captchaid == "u6evv74uroigip8jsa6v8cue75"
+
+
+@pytest.mark.parametrize(
+    ("response_kind", "status", "confirmed"),
+    [
+        ("unknown", 200, False),
+        ("no_data", 200, False),
+        ("throttled", 200, False),
+        ("listing", 503, False),
+        ("no_counter", 200, False),
+        ("listing", 200, True),
+    ],
+)
+def test_only_counted_http_200_listing_confirms_token(
+    monkeypatch,
+    listing_captcha_gate,
+    listing_bad_new,
+    temporarily_unavailable,
+    listing_acts,
+    response_kind,
+    status,
+    confirmed,
+) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from harvester.http import CourtClient, Response
+
+    url = "https://3kas.sudrf.ru/modules.php"
+    html = {
+        "unknown": "<html><body>Служебная страница</body></html>",
+        "no_counter": '<table id="tablcont"></table>',
+        "no_data": listing_bad_new,
+        "throttled": temporarily_unavailable,
+        "listing": listing_acts,
+    }[response_kind]
+    challenge = SimpleNamespace(captchaid="fixture", png=b"png")
+    solver = Mock()
+    solver.cached.return_value = None
+    solver.read.return_value = [("12345", 1.0)]
+    monkeypatch.setattr("harvester.captcha.gate.extract_challenge", lambda _: challenge)
+    client = CourtClient(captcha=solver, captcha_form_url=lambda _: url)
+    client.get = Mock(
+        side_effect=[
+            Response(url, 200, listing_captcha_gate.encode("cp1251", errors="replace")),
+            Response(url, 200, b"<html></html>"),
+            Response(url, status, html.encode("cp1251", errors="replace")),
+        ]
+    )
+    try:
+        response = client.get_passing_captcha(url)
+        assert response.status_code == status
+        if confirmed:
+            solver.accept.assert_called_once_with("3kas.sudrf.ru", challenge, "12345")
+        else:
+            solver.accept.assert_not_called()
+        assert client.get.call_count == 3
+    finally:
+        client.close()

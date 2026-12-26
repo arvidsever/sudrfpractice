@@ -88,3 +88,18 @@ def test_throttling_is_its_own_verdict(temporarily_unavailable: str) -> None:
     assert state.verdict is Verdict.THROTTLED
     assert not state.is_listing
     assert not state.needs_confirmation
+
+
+@pytest.mark.parametrize(
+    ("name", "verdict"),
+    [
+        ("ksoyu_krd_ambiguous", Verdict.CAPTCHA_UNCONFIRMED),
+        ("ksoyu_jrs_database_error", Verdict.PORTAL_ERROR),
+        ("ksoyu_uln_query_output", Verdict.PORTAL_ERROR),
+    ],
+)
+def test_portal_diagnostics_are_not_empty_or_captcha_challenges(name, verdict):
+    from pathlib import Path
+
+    html = (Path(__file__).parent / "fixtures" / f"{name}.html").read_text(encoding="utf-8")
+    assert classify(html).verdict is verdict

@@ -115,8 +115,23 @@ def harvest_listing(
                     log.warning(note)
                     break
 
+                if response.status_code != 200:
+                    status = "failed"
+                    note = f"страница {page}: HTTP {response.status_code}, {state.verdict.value}"
+                    log.warning(note)
+                    break
+
+                if state.verdict in (Verdict.PORTAL_ERROR, Verdict.CAPTCHA_UNCONFIRMED):
+                    status = "failed"
+                    note = f"страница {page}: {state.verdict.value}"
+                    client.back_off(court.domain, settings.cooldown_seconds, note)
+                    log.warning("%s: %s", court.domain, note)
+                    break
+
                 if state.verdict is not Verdict.LISTING:
-                    status = "empty" if state.verdict is Verdict.NO_DATA else "failed"
+                    status = "failed"
+                    if state.verdict is Verdict.NO_DATA:
+                        status = "short" if pages_done else "empty"
                     note = (
                         f"страница {page}: {state.verdict.value}. "
                         "Пустая выдача неотличима от кривого запроса — "

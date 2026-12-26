@@ -38,9 +38,13 @@ def seconds_until_tomorrow() -> float:
 
 
 def run_cycle(settings: Settings) -> None:
+    extra_hours = 0.0
     for stage, hours in STAGES:
+        if stage == "docs":
+            hours += extra_hours
         log.info("КАД: начало этапа %s", stage)
         pause = REST_SECONDS if stage == STAGES[-1][0] else kad.PAUSE_SECONDS
+        started = time.monotonic()
         try:
             result = kad.sweep(settings=settings, only=stage, max_hours=hours)
         except DailyCapReached as exc:
@@ -53,6 +57,10 @@ def run_cycle(settings: Settings) -> None:
             log.exception("КАД: этап %s завершился ошибкой", stage)
             pause = max(pause, settings.cooldown_seconds)
         else:
+            if stage == "texts":
+                # Передаём время только при штатном завершении, без пауз между этапами.
+                extra_hours = max(0.0, hours - (time.monotonic() - started) / 3600)
+                log.info("КАД: карточкам передано %.1f мин от PDF", extra_hours * 60)
             log.info("КАД: этап %s завершён: %s", stage, result)
         pause = max(pause, cooldown_left(kad.HOST))
         log.info("КАД: после этапа %s пауза %.0f с", stage, pause)

@@ -17,8 +17,11 @@ import logging
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 
+from sqlalchemy import create_engine, func, select
+
 from .config import Settings
 from .config import settings as default_settings
+from .db.schema import harvest_run
 from .directories import cartoteki_for, harvested_courts
 from .harvest import harvest_listing
 from .http import CourtOnCooldown
@@ -41,6 +44,60 @@ class CatchupResult:
     problems: list[str] = field(default_factory=list)
 
 
+def publication_progress(settings: Settings, end: date, days: int) -> dict[tuple[str, str], date]:
+    """Последняя полная граница регулярного окна по каждой картотеке."""
+    engine = create_engine(settings.database_url)
+    try:
+        # Узкий разовый запрос не подтверждает полноту обычного добега.
+        # Старые границы не превращают ежедневный обход в повторный сбор архива.
+        query = (
+            select(
+                harvest_run.c.court_domain,
+                harvest_run.c.cartoteka_id,
+                func.max(harvest_run.c.window_to),
+            )
+            .where(
+                harvest_run.c.axis == DateAxis.PUBLICATION.value,
+                harvest_run.c.status == "complete",
+                harvest_run.c.window_to.between(end - timedelta(days=31), end),
+                harvest_run.c.window_to - harvest_run.c.window_from >= days,
+            )
+            .group_by(harvest_run.c.court_domain, harvest_run.c.cartoteka_id)
+        )
+        with engine.connect() as connection:
+            rows = connection.execute(query)
+            return {(court, cartoteka): last for court, cartoteka, last in rows}
+    finally:
+        engine.dispose()
+
+
+def publication_gaps(settings: Settings, domain: str, since: date, end: date) -> dict[str, date]:
+    """Последний непроверенный день в каждой картотеке, даже между полными окнами."""
+    run = harvest_run.c
+    query = (
+        select(run.cartoteka_id, run.window_from, run.window_to)
+        .where(
+            run.court_domain == domain,
+            run.axis == DateAxis.PUBLICATION.value,
+            run.status == "complete",
+            run.window_to >= since,
+            run.window_from <= end,
+        )
+        .order_by(run.window_to.desc())
+    )
+    engine = create_engine(settings.database_url)
+    gaps: dict[str, date] = {}
+    try:
+        with engine.connect() as connection:
+            for key, start, finish in connection.execute(query):
+                day = gaps.get(key, end)
+                if start <= day <= finish:
+                    gaps[key] = start - timedelta(days=1)
+    finally:
+        engine.dispose()
+    return {key: day for key, day in gaps.items() if day >= since}
+
+
 def catchup(
     *,
     settings: Settings | None = None,
@@ -48,26 +105,49 @@ def catchup(
     today: date | None = None,
     only_courts: list[str] | None = None,
     bulk: bool = True,
+    resume: bool = False,
+    repair_since: date | None = None,
 ) -> CatchupResult:
     """Обойти окно последних `days` дней по оси публикации."""
     settings = settings or default_settings
     end = today or date.today()
     start = end - timedelta(days=days)
     result = CatchupResult()
+    completed = publication_progress(settings, end, days) if resume or repair_since else {}
 
     log.info("добег за %s — %s", start, end)
 
     for court in harvested_courts():
         if only_courts is not None and court.domain not in only_courts:
             continue
-        for cartoteka in cartoteki_for(court):
+        gaps = publication_gaps(settings, court.domain, repair_since, end) if repair_since else {}
+        # Сначала свежие публикации. Вечером для уже проверенных картотек
+        # остаётся по одному старому пропуску, с соседним днём для контроля.
+        pairs = cartoteki_for(court)
+        for cartoteka in sorted(pairs, key=lambda c: completed.get((court.domain, c.id)) == end):
+            last = completed.get((court.domain, cartoteka.id))
+            window_end = end
+            window_start = min(start, last) if last else start
+            if last == end:
+                gap = gaps.get(cartoteka.id)
+                if not gap or not repair_since:
+                    continue
+                window_end = min(end, gap + timedelta(days=1))
+                window_start = max(repair_since, window_end - timedelta(days=days))
+                log.info(
+                    "%s/%s: проверка пропуска %s — %s",
+                    court.domain,
+                    cartoteka.id,
+                    window_start,
+                    window_end,
+                )
             try:
                 run = harvest_listing(
                     court,
                     cartoteka,
                     DateAxis.PUBLICATION,
-                    start,
-                    end,
+                    window_start,
+                    window_end,
                     settings=settings,
                     bulk=bulk,
                 )
@@ -88,5 +168,9 @@ def catchup(
             result.acts += run.acts
             if run.status not in ("complete", "empty"):
                 result.problems.append(f"{court.domain}/{cartoteka.id}: {run.status}")
+            if run.status == "throttled":
+                result.skipped += 1
+                log.info("%s: суд попросил паузу", court.domain)
+                break
 
     return result

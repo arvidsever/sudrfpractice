@@ -14,7 +14,7 @@ from harvester.directories import courts
 from harvester.http import AlreadyHarvesting, claim_harvest_lock
 
 MIN_FREE = 10 * 1024**3
-BATCH = 50
+BATCH = 75
 RUN_SECONDS = 15 * 60
 CURSOR = Path("/var/lib/sudrf/subject-cards-last")
 

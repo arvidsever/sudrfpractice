@@ -1,0 +1,10 @@
+[Unit]
+Description=Повторная проверка незавершённых картотек Первого КСОЮ
+After=sudrf-catchup.service
+
+[Service]
+Type=oneshot
+User=sudrf
+WorkingDirectory=/srv/sudrfpractice
+ExecStart=/srv/sudrfpractice/.venv/bin/python -m harvester catchup --court 1kas.sudrf.ru --days 7 --resume --repair-since 20.08.2026
+TimeoutStartSec=9h

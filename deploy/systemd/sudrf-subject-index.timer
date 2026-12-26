@@ -1,0 +1,9 @@
+[Unit]
+Description=Два прогона индекса судов субъектов в сутки
+
+[Timer]
+OnCalendar=*-*-* 10,22:30:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

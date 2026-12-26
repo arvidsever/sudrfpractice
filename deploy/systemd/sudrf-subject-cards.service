@@ -1,6 +1,8 @@
 [Unit]
 Description=Ограниченный сбор карточек судов субъектов
-After=sudrf-cards.service sudrf-catchup.service
+After=sudrf-catchup.service
+# Если таймер основных карточек сработал внутри партии, он дождётся её конца.
+Before=sudrf-cards.service
 
 [Service]
 Type=oneshot

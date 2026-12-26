@@ -1,0 +1,11 @@
+[Unit]
+Description=Обновление индекса опубликованных актов судов субъектов
+After=sudrf-catchup.service sudrf-cards.service
+
+[Service]
+Type=oneshot
+User=sudrf
+WorkingDirectory=/srv/sudrfpractice
+Environment='HARVESTER_HARVEST_LEVELS=["subject"]'
+ExecStart=/srv/sudrfpractice/.venv/bin/python -m scripts.subject_index
+TimeoutStartSec=9h

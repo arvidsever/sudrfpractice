@@ -1,0 +1,8 @@
+[Unit]
+Description=Проверить пропуски Первого КСОЮ после утреннего обхода
+
+[Timer]
+OnCalendar=*-*-* 17:00:00
+
+[Install]
+WantedBy=timers.target

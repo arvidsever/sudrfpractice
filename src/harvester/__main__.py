@@ -156,6 +156,10 @@ def main(argv: list[str] | None = None) -> int:
     catch = sub.add_parser("catchup", help="добрать опубликованное за последние дни")
     catch.add_argument("--days", type=int, default=3, help="сколько дней назад, по умолчанию 3")
     catch.add_argument("--court", action="append")
+    catch.add_argument(
+        "--resume", action="store_true", help="учитывать последние полные окна публикации"
+    )
+    catch.add_argument("--repair-since", type=_parse_date, help="проверить пропуски с дд.мм.гггг")
     catch.add_argument("--pilot", action="store_true", help="без требования ночного окна")
 
     embed_cmd = sub.add_parser("embed", help="нарезать акты и посчитать эмбеддинги")
@@ -737,7 +741,13 @@ def main(argv: list[str] | None = None) -> int:
         from .catchup import catchup
 
         logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
-        result = catchup(days=args.days, only_courts=args.court, bulk=not args.pilot)
+        result = catchup(
+            days=args.days,
+            only_courts=args.court,
+            bulk=not args.pilot,
+            resume=args.resume,
+            repair_since=args.repair_since,
+        )
         print(
             f"окон {result.windows}, дел {result.cases}, ссылок на акты {result.acts}, "
             f"пропущено судов {result.skipped}, неудач {result.failed}"

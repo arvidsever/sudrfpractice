@@ -21,23 +21,10 @@ from pathlib import Path
 
 DATA_DIR = Path(__file__).resolve().parents[2] / "data" / "directories"
 
-#: Суды, где на форме поиска стоит капча. Проверено живьём 06.08.2026
-#: по наличию поля `captcha` в форме (§6 грамматики). У остальных шести
-#: кассационных судов капчи нет.
-CAPTCHA_COURTS: frozenset[str] = frozenset(
+# В первой группе 26 декабря 2026 года сверили контрольное окно
+# публикаций со счётчиком и сохранили текст из открытой карточки.
+ENABLED_CAPTCHA_SUBJECTS = frozenset(
     {
-        "1kas.sudrf.ru",
-        "3kas.sudrf.ru",
-        "4kas.sudrf.ru",
-        "6kas.sudrf.ru",
-        # Разведка 03.10.2026: из апелляционных капча у 2 АСОЮ и у
-        # Апелляционного военного. Генератор тот же, что у КСОЮ, и модель
-        # его читает; у военного мешали только баннеры (см. extract_challenge).
-        "2ap.sudrf.ru",
-        "vap.sudrf.ru",
-        # Суды субъектов: ответили воротами капчи в первую ночь индекса
-        # (16–17.10.2026), хотя бы раз — фраза «проверочный код» однозначна.
-        "vs.hak.sudrf.ru",
         "vs.mor.sudrf.ru",
         "vs.udm.sudrf.ru",
         "vs.krm.sudrf.ru",
@@ -52,9 +39,43 @@ CAPTCHA_COURTS: frozenset[str] = frozenset(
         "oblsud.mrm.sudrf.ru",
         "oblsud.mo.sudrf.ru",
         "oblsud.chel.sudrf.ru",
-        # Краснодарский краевой ворот не показал, но все 42 окна — пустая
-        # форма вместо выдачи на первой странице: так капча-суд отвечает
-        # на истёкший токен (см. CourtClient.get_passing_captcha).
+        # Эти суды уже участвовали в сборе. В журнале подтверждены и
+        # запрос кода, и успешное получение дел.
+        "oblsud.irk.sudrf.ru",
+        "oblsud.orb.sudrf.ru",
+        "oblsud.pnz.sudrf.ru",
+        "oblsud.svd.sudrf.ru",
+        "sankt-peterburgsky.spb.sudrf.ru",
+        # Единичный отказ не отменяет предыдущие полные выдачи.
+        "gs.sev.sudrf.ru",
+        "oblsud.hrs.sudrf.ru",
+        "oblsud.iwn.sudrf.ru",
+    }
+)
+
+#: Суды, где на форме поиска стоит капча. Проверено живьём 06.08.2026
+#: по наличию поля `captcha` в форме (§6 грамматики). У остальных шести
+#: кассационных судов капчи нет.
+CAPTCHA_COURTS: frozenset[str] = frozenset(
+    {
+        "1kas.sudrf.ru",
+        "3kas.sudrf.ru",
+        "4kas.sudrf.ru",
+        "6kas.sudrf.ru",
+        # Разведка 03.10.2026: из апелляционных капча у 2 АСОЮ и у
+        # Апелляционного военного. Генератор тот же, что у КСОЮ, и модель
+        # его читает; у военного мешали только баннеры (см. extract_challenge).
+        "2ap.sudrf.ru",
+        "vap.sudrf.ru",
+        # Суды субъектов — формы и ответы портала за октябрь и декабрь 2026 года.
+        *ENABLED_CAPTCHA_SUBJECTS,
+        "vs.hak.sudrf.ru",
+        "vs.lnr.sudrf.ru",
+        # 26 декабря 2026 года: Ульяновск сообщил об отсутствующем коде,
+        # Орёл выдал форму с проверкой, но ответ на поиск не получен.
+        "oblsud.uln.sudrf.ru",
+        "oblsud.orl.sudrf.ru",
+        # Архивная страница содержит ошибку идентификатора проверочного кода.
         "kraevoi.krd.sudrf.ru",
     }
 )
@@ -127,6 +148,13 @@ class Court:
     @property
     def has_captcha(self) -> bool:
         return self.domain in CAPTCHA_COURTS
+
+
+def subject_enabled(item: Court) -> bool:
+    """Наличие капчи в поиске само по себе не доказывает доступность карточек."""
+    return item.level == "subject" and (
+        not item.has_captcha or item.domain in ENABLED_CAPTCHA_SUBJECTS
+    )
 
 
 @dataclass(frozen=True, slots=True)

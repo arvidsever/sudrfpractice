@@ -3,6 +3,7 @@
 import logging
 import shutil
 import time
+from collections import defaultdict
 from datetime import date, timedelta
 
 from scripts.subject_cards import MIN_FREE
@@ -10,7 +11,7 @@ from sqlalchemy import create_engine, func, select
 
 from harvester.config import Settings
 from harvester.db.schema import harvest_task
-from harvester.directories import harvested_courts
+from harvester.directories import harvested_courts, subject_enabled
 from harvester.http import claim_harvest_lock
 from harvester.plan import fill_queue
 from harvester.run import run_queue
@@ -22,7 +23,7 @@ def plan_updates(settings: Settings, domains: list[str], end: date) -> int:
     # в очереди, даже если уже поставлены следующие месяцы.
     task = harvest_task.c
     boundaries = (
-        select(func.max(task.window_to).label("last_day"))
+        select(task.court_domain, func.max(task.window_to).label("last_day"))
         .where(task.axis == DateAxis.PUBLICATION.value, task.court_domain.in_(domains))
         .group_by(task.court_domain, task.cartoteka_id)
         .subquery()
@@ -30,12 +31,26 @@ def plan_updates(settings: Settings, domains: list[str], end: date) -> int:
     engine = create_engine(settings.database_url)
     try:
         with engine.connect() as connection:
-            through = connection.scalar(select(func.min(boundaries.c.last_day)))
+            rows = connection.execute(
+                select(boundaries.c.court_domain, func.min(boundaries.c.last_day)).group_by(
+                    boundaries.c.court_domain
+                )
+            )
+            progress = dict(rows.all())
     finally:
         engine.dispose()
 
-    if through and through >= end:
-        return 0
+    # Подключение отставшего суда не должно повторно ставить в очередь
+    # месяцы, которые другие суды уже обрабатывают в ежедневных окнах.
+    groups = defaultdict(list)
+    for domain in domains:
+        through = progress.get(domain)
+        if through is None or through < end:
+            groups[through].append(domain)
+    return sum(_plan_group(settings, group, through, end) for through, group in groups.items())
+
+
+def _plan_group(settings: Settings, domains: list[str], through: date | None, end: date) -> int:
     # Свежие публикации ставим отдельно, чтобы длинный перерыв не заставлял
     # начинать с месячного окна. Повторно проверяем две предыдущие даты.
     start = end - timedelta(days=2)
@@ -51,7 +66,7 @@ def plan_updates(settings: Settings, domains: list[str], end: date) -> int:
 def main() -> int:
     logging.basicConfig(level=logging.INFO)
     settings = Settings()
-    domains = [c.domain for c in harvested_courts() if c.level == "subject" and not c.has_captcha]
+    domains = [c.domain for c in harvested_courts() if subject_enabled(c)]
     if not domains:
         raise RuntimeError("Для индекса субъектов нужен уровень subject")
     claim_harvest_lock(settings, wait=True)

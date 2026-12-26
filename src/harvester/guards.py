@@ -58,7 +58,7 @@ class Verdict(Enum):
     THROTTLED = "throttled"
     #: Портал выводит служебную диагностику вместо дел.
     PORTAL_ERROR = "portal_error"
-    #: Сам суд не различает ошибку идентификатора кода и отсутствие данных.
+    #: Отсутствие или ошибка идентификатора не доказывают неверное прочтение кода.
     CAPTCHA_UNCONFIRMED = "captcha_unconfirmed"
     #: Ответ вообще не похож ни на одно из известных состояний — новая вёрстка,
     #: страница WAF, ошибка платформы. Разбирать нельзя, нужна новая фикстура.
@@ -103,9 +103,16 @@ def classify(html: str) -> PageState:
 
     if _THROTTLED_MARKER in html:
         return PageState(verdict=Verdict.THROTTLED)
-    if "Неверный идентификатор проверочного кода или данные отсутствуют" in error_text:
+    if (
+        "Неверный идентификатор проверочного кода или данные отсутствуют" in error_text
+        or "Проверочный код отсутствует или повреждён" in error_text
+    ):
         return PageState(verdict=Verdict.CAPTCHA_UNCONFIRMED)
-    if "pg_connect(): Unable to connect" in html or "====<br><b>QUERY:</b> select" in html:
+    if (
+        "pg_connect(): Unable to connect" in html
+        or "====<br><b>QUERY:</b> select" in html
+        or "FATAL ERROR LEVEL " in html
+    ):
         return PageState(verdict=Verdict.PORTAL_ERROR)
     if _CAPTCHA_MARKER in error_text or _CAPTCHA_MARKER in html:
         return PageState(verdict=Verdict.CAPTCHA_GATE)

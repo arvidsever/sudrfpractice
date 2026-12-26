@@ -28,7 +28,7 @@ def test_military_court_has_no_number_and_no_regions() -> None:
 
 def test_captcha_courts_match_the_live_survey() -> None:
     """КСОЮ проверены 06.08.2026, АСОЮ — 03.10.2026, по полю `captcha` в форме;
-    суды субъектов — по воротам капчи в первую ночь индекса, 16–17.10.2026."""
+    суды субъектов — по журналам октября и проверке 26 декабря 2026 года."""
     assert {
         "1kas.sudrf.ru",
         "3kas.sudrf.ru",
@@ -37,7 +37,7 @@ def test_captcha_courts_match_the_live_survey() -> None:
         "2ap.sudrf.ru",
         "vap.sudrf.ru",
     } == {c for c in CAPTCHA_COURTS if court(c).level != "subject"}
-    assert sum(court(c).level == "subject" for c in CAPTCHA_COURTS) == 16
+    assert sum(court(c).level == "subject" for c in CAPTCHA_COURTS) == 27
     assert court("2kas.sudrf.ru").has_captcha is False
     assert court("3kas.sudrf.ru").has_captcha is True
 
@@ -111,3 +111,21 @@ def test_regional_courts_always_get_a_captcha_solver(monkeypatch) -> None:
     monkeypatch.setattr(client_module, "shared_solver", lambda: object())
     assert client_module.open_client(court("oblsud.kln.sudrf.ru")).captcha is not None
     assert client_module.open_client(court("2kas.sudrf.ru")).captcha is None
+
+
+def test_subject_captcha_and_collection_are_separate():
+    from harvester.directories import ENABLED_CAPTCHA_SUBJECTS, subject_enabled
+
+    assert len(ENABLED_CAPTCHA_SUBJECTS) == 22
+    assert all(court(d).has_captcha and subject_enabled(court(d)) for d in ENABLED_CAPTCHA_SUBJECTS)
+    assert not subject_enabled(court("1kas.sudrf.ru"))
+    assert not subject_enabled(court("2kas.sudrf.ru"))
+    for d in (
+        "vs.hak.sudrf.ru",
+        "kraevoi.krd.sudrf.ru",
+        "vs.lnr.sudrf.ru",
+        "oblsud.uln.sudrf.ru",
+        "oblsud.orl.sudrf.ru",
+    ):
+        assert court(d).has_captcha
+        assert not subject_enabled(court(d))

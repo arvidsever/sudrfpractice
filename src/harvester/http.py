@@ -591,16 +591,14 @@ class CourtClient:
             arm_back_off=arm_back_off,
         )
         verdict = classify(response.text).verdict
-        # UNKNOWN на капча-суде — это тоже ворота, просто без слов. С истёкшим
-        # токеном платформа тихо отдаёт форму поиска вместо выдачи: ни таблицы,
-        # ни блока ошибки, ни фразы «проверочный код», по которой ворота
-        # опознаются. 20.08.2026 на этом умерло больше тысячи окон — все
-        # на первой странице и все у трёх капчевых судов.
-        if verdict is not Verdict.CAPTCHA_GATE and not (
-            verdict is Verdict.UNKNOWN and solver is not None
+        # Уточнение диагноза для прежних UNKNOWN не меняет порядок запросов.
+        # При ошибке портала или HTTP к форме повторно не обращаемся.
+        if (
+            response.status_code != 200
+            or solver is None
+            or self.captcha_form_url is None
+            or verdict not in (Verdict.CAPTCHA_GATE, Verdict.UNKNOWN, Verdict.CAPTCHA_UNCONFIRMED)
         ):
-            return response
-        if solver is None or self.captcha_form_url is None:
             return response
 
         solver.forget(host)

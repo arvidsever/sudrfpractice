@@ -54,11 +54,10 @@ def test_index_uses_shared_lock_and_only_eligible_subjects(monkeypatch):
     assert subject_index.main() == 0
     lock.assert_called_once_with(settings, wait=True)
     domains = plan.call_args.args[1]
-    assert domains
+    assert "oblsud.mo.sudrf.ru" in domains
+    assert "vs.hak.sudrf.ru" not in domains
     assert set(domains) == {
-        c.domain
-        for c in subject_index.harvested_courts()
-        if c.level == "subject" and not c.has_captcha
+        c.domain for c in subject_index.harvested_courts() if subject_index.subject_enabled(c)
     }
     run.assert_called_once_with(
         settings=settings, only_courts=domains, max_hours=1.25, limit_per_court=8
@@ -69,3 +68,13 @@ def test_index_uses_shared_lock_and_only_eligible_subjects(monkeypatch):
     monkeypatch.setattr(subject_index.shutil, "disk_usage", lambda _: SimpleNamespace(free=0))
     assert subject_index.main() == 0
     assert plan.call_count == run.call_count == 2
+
+
+def test_new_court_does_not_repeat_other_courts_archive(db_settings, monkeypatch):
+    monkeypatch.setattr(settings, "harvest_levels", ("subject",))
+    first, late, new = [c.domain for c in subject_index.harvested_courts()][:3]
+    end = date(2026, 12, 25)
+    assert subject_index.plan_updates(db_settings, [first], end) == 8
+    assert subject_index.plan_updates(db_settings, [late], date(2026, 10, 16)) == 8
+    assert subject_index.plan_updates(db_settings, [first, late, new], end) == 4 * 8 + 8
+    assert subject_index.plan_updates(db_settings, [first, late, new], end) == 0

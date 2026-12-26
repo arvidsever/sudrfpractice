@@ -89,3 +89,21 @@ def test_one_batch_uses_regular_collector(monkeypatch):
     )
     context.__exit__.assert_called_once()
     engine.dispose.assert_called_once()
+
+
+def test_rotation_includes_confirmed_court_but_skips_unconfirmed(monkeypatch, tmp_path):
+    from harvester.directories import court
+
+    monkeypatch.setattr(
+        subject_cards,
+        "courts",
+        lambda: [
+            court("kraevoi.krd.sudrf.ru"),
+            court("oblsud.mo.sudrf.ru"),
+            court("vs.hak.sudrf.ru"),
+        ],
+    )
+    pending = Mock(return_value=[1])
+    monkeypatch.setattr(subject_cards, "pending_cards", pending)
+    assert subject_cards.choose_court(None, tmp_path / "last") == "oblsud.mo.sudrf.ru"
+    pending.assert_called_once_with(None, "oblsud.mo.sudrf.ru", 1, with_act=True)

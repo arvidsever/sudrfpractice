@@ -236,8 +236,10 @@ def test_empty_second_page_is_short(db_settings, monkeypatch, listing_acts, list
     ("fixture_name", "verdict"),
     [
         ("ksoyu_krd_ambiguous", "captcha_unconfirmed"),
+        ("ksoyu_krd_missing_code", "captcha_unconfirmed"),
         ("ksoyu_jrs_database_error", "portal_error"),
         ("ksoyu_uln_query_output", "portal_error"),
+        ("ksoyu_amr_portal_error", "portal_error"),
     ],
 )
 def test_portal_diagnostic_stops_collection(db_settings, monkeypatch, fixture_name, verdict):

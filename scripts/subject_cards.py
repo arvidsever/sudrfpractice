@@ -10,7 +10,7 @@ from sqlalchemy import Connection, create_engine
 
 from harvester.cards import collect_cards, pending_cards
 from harvester.config import Settings
-from harvester.directories import courts
+from harvester.directories import courts, subject_enabled
 from harvester.http import AlreadyHarvesting, claim_harvest_lock
 
 MIN_FREE = 10 * 1024**3
@@ -20,9 +20,7 @@ CURSOR = Path("/var/lib/sudrf/subject-cards-last")
 
 
 def choose_court(connection: Connection, cursor: Path = CURSOR) -> str | None:
-    eligible = sorted(
-        court.domain for court in courts() if court.level == "subject" and not court.has_captcha
-    )
+    eligible = sorted(court.domain for court in courts() if subject_enabled(court))
     last = cursor.read_text(encoding="utf-8").strip() if cursor.exists() else ""
     ordered = [domain for domain in eligible if domain > last] + [
         domain for domain in eligible if domain <= last

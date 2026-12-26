@@ -38,6 +38,10 @@ class OutsideCollectionWindow(RuntimeError):
 class CaptchaNotPassed(RuntimeError):
     """Суд с капчей не пропустил нас после всех попыток."""
 
+    def __init__(self, message: str, *, responses: tuple[Response, ...] = ()):
+        super().__init__(message)
+        self.responses = responses
+
 
 class CourtOnCooldown(RuntimeError):
     """Суд просил отступить, и срок паузы ещё не вышел."""
@@ -609,7 +613,8 @@ class CourtClient:
             return response
 
         readings = solver.read(challenge, limit=attempts)
-        for text, likelihood in readings:
+        refusals = []
+        for text, _ in readings:
             candidate = with_captcha(url, text, challenge.captchaid)
             response = self.get(candidate, arm_back_off=arm_back_off)
             state = classify(response.text)
@@ -627,12 +632,17 @@ class CourtClient:
                         state.verdict.value,
                     )
                 return response
-            log.info("%s: прочтение %s не подошло (правдоподобие %.3f)", host, text, likelihood)
+            # Не передаём в архив адрес с введённым кодом и идентификатором.
+            refusals.append(Response(url, response.status_code, response.content))
+            log.info("%s: вариант ответа отклонён", host)
 
         # Картинка не сменится ещё несколько минут, а значит и прочтения
         # будут те же. Отступаем, вместо того чтобы копить отказы.
         self.back_off(host, self.settings.captcha_cooldown_seconds, "капча не поддалась")
-        raise CaptchaNotPassed(f"{host}: ни одно из {len(readings)} прочтений капчи не подошло")
+        raise CaptchaNotPassed(
+            f"{host}: ни одно из {len(readings)} прочтений капчи не подошло",
+            responses=tuple(refusals),
+        )
 
     @property
     def requests_today(self) -> dict[str, int]:

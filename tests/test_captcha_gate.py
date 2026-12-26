@@ -218,3 +218,33 @@ def test_only_counted_http_200_listing_confirms_token(
         assert client.get.call_count == 3
     finally:
         client.close()
+
+
+def test_refusal_propagates_only_error_pages(monkeypatch, listing_captcha_gate):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from harvester.http import CaptchaNotPassed, CourtClient, Response
+
+    url = "https://2kas.sudrf.ru/modules.php"
+    payload = listing_captcha_gate.encode("cp1251")
+    solver = Mock()
+    solver.cached.return_value = None
+    solver.read.return_value = [("12345", 1.0)]
+    monkeypatch.setattr(
+        "harvester.captcha.gate.extract_challenge", lambda _: SimpleNamespace(captchaid="fixture")
+    )
+    with CourtClient(captcha=solver, captcha_form_url=lambda _: url) as client:
+        client.back_off = Mock()
+        client.get = Mock(
+            side_effect=[
+                Response(url, 200, payload),
+                Response(url, 200, b"form"),
+                Response(url + "?captcha=12345", 200, payload, headers={"test": "secret"}),
+            ]
+        )
+        with pytest.raises(CaptchaNotPassed) as caught:
+            client.get_passing_captcha(url)
+        assert caught.value.responses == (Response(url, 200, payload),)
+        client.back_off.assert_called_once()
+        solver.accept.assert_not_called()

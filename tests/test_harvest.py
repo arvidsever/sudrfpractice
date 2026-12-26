@@ -257,3 +257,97 @@ def test_portal_diagnostic_stops_collection(db_settings, monkeypatch, fixture_na
     assert verdict in result.note
     get.assert_called_once()
     pause.assert_called_once_with("2kas.sudrf.ru", db_settings.cooldown_seconds, result.note)
+
+
+def test_captcha_refusals_are_saved_and_linked_to_failed_run(
+    db_settings, monkeypatch, listing_captcha_gate
+):
+    import hashlib
+
+    import zstandard
+
+    from harvester.http import CaptchaNotPassed
+
+    payload1 = listing_captcha_gate.encode("cp1251")
+    payload2 = payload1 + b"\n<!-- second response -->"
+    token_url = "https://2kas.sudrf.ru/modules.php?captcha=12345&captchaid=secret"
+    responses = tuple(Response(token_url, 200, p) for p in (payload1, payload2, payload1))
+    hashes = [hashlib.sha256(response.content).hexdigest() for response in responses]
+
+    def fail(_self, _url, **_kwargs):
+        raise CaptchaNotPassed("отказ", responses=responses)
+
+    monkeypatch.setattr("harvester.http.CourtClient.get_passing_captcha", fail)
+    with pytest.raises(CaptchaNotPassed, match="отказ"):
+        _harvest(db_settings)
+
+    engine = create_engine(db_settings.database_url)
+    with engine.connect() as connection:
+        status, note = connection.execute(select(harvest_run.c.status, harvest_run.c.note)).one()
+        pages = connection.execute(select(raw_page.c.sha256, raw_page.c.path, raw_page.c.url)).all()
+    engine.dispose()
+
+    assert status == "failed"
+    position = 0
+    for digest in hashes:
+        position = note.index(digest, position) + len(digest)
+    assert "captcha=" not in note and "captchaid=" not in note
+    assert {row.sha256 for row in pages} == set(hashes)
+    assert len(pages) == 2
+    for row in pages:
+        assert "captcha=" not in row.url and "captchaid=" not in row.url
+        content = zstandard.ZstdDecompressor().decompress(
+            (db_settings.raw_root / row.path).read_bytes()
+        )
+        assert hashlib.sha256(content).hexdigest() == row.sha256
+        assert content in (payload1, payload2)
+
+
+def test_captcha_gate_response_is_saved_and_linked_to_failed_run(
+    db_settings, monkeypatch, listing_captcha_gate
+):
+    import hashlib
+
+    import zstandard
+
+    payload = listing_captcha_gate.encode("cp1251")
+    digest = hashlib.sha256(payload).hexdigest()
+    monkeypatch.setattr(
+        "harvester.http.CourtClient.get_passing_captcha",
+        lambda _self, url, **_kwargs: Response(url, 200, payload),
+    )
+    result = _harvest(db_settings)
+    engine = create_engine(db_settings.database_url)
+    with engine.connect() as connection:
+        status, note = connection.execute(select(harvest_run.c.status, harvest_run.c.note)).one()
+        page = connection.execute(select(raw_page.c.sha256, raw_page.c.path)).one()
+    engine.dispose()
+
+    assert result.status == status == "failed"
+    assert digest in note
+    assert page.sha256 == digest
+    assert (
+        zstandard.ZstdDecompressor().decompress((db_settings.raw_root / page.path).read_bytes())
+        == payload
+    )
+
+
+def test_archive_error_does_not_replace_refusal(db_settings, monkeypatch, listing_captcha_gate):
+    from unittest.mock import Mock
+
+    from harvester.http import CaptchaNotPassed
+
+    refusal = Response("https://2kas.sudrf.ru/", 200, listing_captcha_gate.encode("cp1251"))
+    failure = CaptchaNotPassed("отказ", responses=(refusal,))
+    monkeypatch.setattr("harvester.http.CourtClient.get_passing_captcha", Mock(side_effect=failure))
+    monkeypatch.setattr("harvester.harvest.RawStore.save", Mock(side_effect=OSError("disk full")))
+    with pytest.raises(CaptchaNotPassed) as caught:
+        _harvest(db_settings)
+    assert caught.value is failure
+    engine = create_engine(db_settings.database_url)
+    with engine.connect() as connection:
+        status, note = connection.execute(select(harvest_run.c.status, harvest_run.c.note)).one()
+    engine.dispose()
+    assert status == "failed"
+    assert note.startswith("CaptchaNotPassed: отказ")
+    assert "ошибка архива" in note

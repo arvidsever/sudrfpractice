@@ -32,7 +32,7 @@ from .config import settings as default_settings
 from .db import store
 from .directories import Cartoteka, Court
 from .guards import Verdict, classify, listing_kind, suspect_wrong_delo_id
-from .http import CourtOnCooldown, OutsideCollectionWindow
+from .http import CaptchaNotPassed, CourtOnCooldown, OutsideCollectionWindow, Response
 from .parse.listing import parse_listing
 from .raw import RawStore
 from .urls import DateAxis, listing_url, page_count
@@ -87,6 +87,28 @@ def harvest_listing(
             window_to=date_to,
         )
 
+    def archive_refusals(responses: tuple[Response, ...], listing_url: str) -> str:
+        # Повтор одного HTML не создаёт новый raw_page. В журнале сохраняем
+        # каждое вхождение по порядку, включая совпадающие ответы.
+        refs = []
+        for refused in responses:
+            try:
+                raw = raw_store.save(
+                    refused.content,
+                    url=listing_url,
+                    court_domain=court.domain,
+                    http_status=refused.status_code,
+                    content_kind="captcha_refusal",
+                )
+                with engine.begin() as connection:
+                    raw_id = store.save_raw_page(connection, raw)
+                refs.append(f"{raw_id}:{raw.path}")
+            except Exception:
+                # Сбой архива не должен подменять причину остановки обхода.
+                log.exception("не удалось сохранить отказ, обход %d", run_id)
+                refs.append("ошибка архива")
+        return ", ".join(refs)
+
     try:
         with open_client(court, cartoteka, settings=settings, bulk=bulk) as client:
             page = 1
@@ -96,6 +118,17 @@ def harvest_listing(
                 url = listing_url(court, cartoteka, axis, date_from, date_to, page=page)
                 response = client.get_passing_captcha(url)
 
+                html = response.text
+                state = classify(html)
+                if state.verdict in (Verdict.CAPTCHA_GATE, Verdict.CAPTCHA_UNCONFIRMED):
+                    status = "failed"
+                    note = f"страница {page}: {state.verdict.value}"
+                    note += f", raw_page={archive_refusals((response,), url)}"
+                    if state.verdict is Verdict.CAPTCHA_UNCONFIRMED:
+                        client.back_off(court.domain, settings.cooldown_seconds, note)
+                    log.warning("%s: %s", court.domain, note)
+                    break
+
                 record = raw_store.save(
                     response.content,
                     url=url,
@@ -104,8 +137,6 @@ def harvest_listing(
                     content_kind="listing",
                 )
 
-                html = response.text
-                state = classify(html)
                 if state.verdict is Verdict.THROTTLED:
                     status = "throttled"
                     note = (
@@ -121,7 +152,7 @@ def harvest_listing(
                     log.warning(note)
                     break
 
-                if state.verdict in (Verdict.PORTAL_ERROR, Verdict.CAPTCHA_UNCONFIRMED):
+                if state.verdict is Verdict.PORTAL_ERROR:
                     status = "failed"
                     note = f"страница {page}: {state.verdict.value}"
                     client.back_off(court.domain, settings.cooldown_seconds, note)
@@ -209,6 +240,13 @@ def harvest_listing(
                     status = "short"
                     note = f"счётчик обещал {expected}, разобрано {cases}"
 
+    except CaptchaNotPassed as exc:
+        status = "failed"
+        note = f"{type(exc).__name__}: {exc}"
+        if exc.responses:
+            note += f", страница {page}, raw_page={archive_refusals(exc.responses, url)}"
+        log.warning("%s", note)
+        raise
     except OutsideCollectionWindow as exc:
         # Собирать было нельзя — это не недосбор. Записанное сюда `failed`
         # заставило бы сверку полноты (этап 5.2) искать причину там, где

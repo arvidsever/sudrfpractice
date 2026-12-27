@@ -34,6 +34,7 @@ import time
 from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
+from itertools import zip_longest
 
 import httpx
 from selectolax.parser import HTMLParser
@@ -232,6 +233,17 @@ class CardNotFound(RuntimeError):
 
 class PdfTimeout(TimeoutError):
     """PDF не удалось получить за ограниченное число попыток."""
+
+
+def _connection_reset(exc: BaseException) -> bool:
+    """httpx и httpcore оборачивают системный сброс соединения."""
+    import errno
+
+    while exc is not None:
+        if isinstance(exc, OSError) and exc.errno == errno.ECONNRESET:
+            return True
+        exc = exc.__cause__
+    return False
 
 
 def _blocked(status: int, text: str) -> bool:
@@ -847,17 +859,24 @@ def sweep_search(
         known_windows = {
             (row.court_tag, row.window_from): row for row in connection.execute(select(kad_window))
         }
-    # Сначала свежие месяцы всех судов, затем самые давние сверки.
-    # Иначе начало архива одного суда может занять всё время этапа.
-    windows = []
+    # Новые окна важнее сверок. В сверках чередуем последние 24 месяца
+    # регистрации с архивом, чтобы обе очереди получали время этапа.
+    month_index = today.year * 12 + today.month - 1 - 23
+    recent_year, recent_month = divmod(month_index, 12)
+    recent_from = date(recent_year, recent_month + 1, 1)
+    priority, recent, archive = [], [], []
     for court in COURTS:
         for start_day, end_day in months(start, today):
             known = known_windows.get((court, start_day))
             if known is None or known.window_to != end_day:
-                windows.append((0, -start_day.toordinal(), court, start_day, end_day, known))
+                priority.append((-start_day.toordinal(), court, start_day, end_day, known))
             elif known.done_at <= stale:
-                windows.append((1, known.done_at.timestamp(), court, start_day, end_day, known))
-    for _, _, court, start_day, end_day, known in sorted(windows):
+                queue = recent if start_day >= recent_from else archive
+                queue.append((known.done_at.timestamp(), court, start_day, end_day, known))
+    windows = sorted(priority)
+    for pair in zip_longest(sorted(recent), sorted(archive)):
+        windows.extend(window for window in pair if window is not None)
+    for _, court, start_day, end_day, known in windows:
         if until is not None and time.monotonic() > until:
             break
         response = None
@@ -1005,7 +1024,9 @@ def fetch_docs(session, engine: Engine, *, until: float | None = None, chunk: in
             except (CourtOnCooldown, DailyCapReached, Blocked):
                 raise
             except Exception as exc:  # noqa: BLE001
-                if isinstance(exc, (CardNotFound, httpx.TimeoutException)):
+                if isinstance(exc, (CardNotFound, httpx.TimeoutException)) or _connection_reset(
+                    exc
+                ):
                     unavailable_cards.add(row.case_id)
                     consecutive_unavailable += 1
                     log.warning(

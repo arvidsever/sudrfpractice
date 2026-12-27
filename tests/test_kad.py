@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 from datetime import date
 from pathlib import Path
@@ -608,7 +609,24 @@ def _kad_docs_sqlite(case_count: int):
     return engine
 
 
-@pytest.mark.parametrize("error", [CardNotFound("404"), httpx.ReadTimeout("timeout")])
+def _wrapped_connection_reset():
+    import httpcore
+
+    error = httpx.ReadError("[Errno 104] Connection reset by peer")
+    error.__cause__ = httpcore.ReadError("[Errno 104] Connection reset by peer")
+    error.__cause__.__cause__ = ConnectionResetError(errno.ECONNRESET, "Connection reset by peer")
+    return error
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        CardNotFound("404"),
+        httpx.ReadTimeout("timeout"),
+        ConnectionResetError(errno.ECONNRESET, "Connection reset by peer"),
+        _wrapped_connection_reset(),
+    ],
+)
 def test_one_missing_card_does_not_block_later_cases_and_is_retryable(error) -> None:
     from types import SimpleNamespace
 
@@ -676,7 +694,7 @@ def test_three_consecutive_card_failures_back_off_across_chunks_and_reset_on_suc
             self.asked.append(case_id)
             if case_id != case_ids[1]:
                 if mixed and case_id == case_ids[3]:
-                    raise httpx.ReadTimeout("timeout")
+                    raise _wrapped_connection_reset()
                 raise CardNotFound("404")
             return []
 
@@ -949,6 +967,79 @@ def test_recent_windows_all_courts_before_oldest_recounts(db_settings, tmp_path,
     assert sweep_search(session, engine, store, **args) == 0
     assert not calls
     engine.dispose()
+
+
+def test_search_prioritizes_new_windows_and_alternates_recent_and_archive(monkeypatch):
+    from contextlib import nullcontext
+    from datetime import UTC, datetime, timedelta
+    from types import SimpleNamespace
+
+    from sqlalchemy.sql import Select
+
+    from harvester import kad
+
+    today = date(2026, 12, 27)
+    month_ends = {
+        date(2026, 12, 1): today,
+        date(2026, 11, 1): date(2026, 11, 30),
+        date(2025, 2, 1): date(2025, 2, 28),
+        date(2025, 1, 1): date(2025, 1, 31),
+        date(2025, 3, 1): date(2025, 3, 31),
+        date(2024, 12, 1): date(2024, 12, 31),
+        date(2024, 11, 1): date(2024, 11, 30),
+    }
+    now = datetime.now(UTC)
+    known = [
+        SimpleNamespace(
+            court_tag="SIP",
+            window_from=day,
+            window_to=date(2026, 11, 29) if day == date(2026, 11, 1) else month_ends[day],
+            total=0,
+            done_at=now - timedelta(days=age),
+        )
+        for day, age in {
+            date(2026, 11, 1): 0,
+            date(2025, 2, 1): 11,
+            date(2025, 1, 1): 8,
+            date(2025, 3, 1): 9,
+            date(2024, 12, 1): 9,
+            date(2024, 11, 1): 10,
+        }.items()
+    ]
+    connection = SimpleNamespace(
+        execute=lambda statement: known if isinstance(statement, Select) else None
+    )
+    engine = SimpleNamespace(
+        connect=lambda: nullcontext(connection), begin=lambda: nullcontext(connection)
+    )
+
+    calls = []
+    monkeypatch.setattr(kad, "COURTS", ("SIP",))
+    monkeypatch.setattr(kad, "months", lambda start, end: month_ends.items())
+
+    def recount(session, court, start, end):
+        calls.append(start)
+        return _Response(page(0, []))
+
+    monkeypatch.setattr(kad, "_search_with_retry", recount)
+    monkeypatch.setattr(kad, "_save_raw", lambda *args: None)
+
+    def close_window(session, engine, store, court, start, end, response):
+        calls.append(start)
+        return {}, 0, True
+
+    monkeypatch.setattr(kad, "_closed", close_window)
+    monkeypatch.setattr(kad, "_store_cases", lambda *args: 0)
+    assert sweep_search(None, engine, None, today=today) == 0
+    assert calls == [
+        date(2026, 12, 1),
+        date(2026, 11, 1),
+        date(2025, 2, 1),
+        date(2024, 11, 1),
+        date(2025, 3, 1),
+        date(2024, 12, 1),
+        date(2025, 1, 1),
+    ]
 
 
 def test_changed_window_reuses_first_page_and_counts_only_inserted(

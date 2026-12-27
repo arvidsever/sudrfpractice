@@ -83,7 +83,7 @@ def test_one_batch_uses_regular_collector(monkeypatch):
     collect.assert_called_once_with(
         "example.sudrf.ru",
         settings=settings,
-        limit=75,
+        limit=100,
         with_act=True,
         until=10 + 15 * 60,
     )

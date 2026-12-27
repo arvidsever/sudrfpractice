@@ -446,6 +446,13 @@ def test_one_unanswered_window_does_not_end_the_run(db_settings, tmp_path) -> No
         closed = connection.execute(select(func.count()).select_from(vsrf_window)).scalar_one()
     assert closed == 5, "одно окно из шести осталось открытым, остальные собраны"
 
+    # Следующий прогон после срока повторной сверки снова проверяет все окна.
+    from datetime import UTC, datetime, timedelta
+
+    with engine.begin() as connection:
+        connection.execute(
+            vsrf_window.update().values(done_at=datetime.now(UTC) - timedelta(days=2))
+        )
     with pytest.raises(RuntimeError):
         sweep_listing("acts", Flaky(honest, 3), engine, RawStore(tmp_path), **window)
     engine.dispose()
@@ -593,3 +600,78 @@ def test_network_failure_does_not_end_the_run_and_keeps_the_pdf(db_settings, tmp
     with engine.connect() as connection:
         assert sorted(connection.execute(select(vsrf_act_text.c.pdf_id)).scalars()) == [1, 2]
     engine.dispose()
+
+
+@pytest.mark.parametrize("source", ["acts", "claims"])
+@pytest.mark.parametrize(
+    ("month", "saved_end", "age_hours", "should_check"),
+    [
+        (1, 31, 1, False),  # исторический месяц
+        (1, 30, 1, True),  # граница даже исторического окна отличается
+        (5, 31, 23, False),  # завершённый месяц сверили недавно
+        (5, 31, 25, True),
+        (5, None, None, True),  # окно ещё не закрывалось
+        (6, 20, 5, False),  # текущий месяц сверили недавно
+        (6, 20, 7, True),
+        (6, 19, 1, True),  # окно расширилось с предыдущего запуска
+    ],
+)
+def test_recent_listing_rechecks_only_when_due(
+    source, month, saved_end, age_hours, should_check, monkeypatch
+):
+    """Перезапуск после тайм-аута не перечитывает только что сверенные окна."""
+    from datetime import UTC, datetime, timedelta
+    from types import SimpleNamespace
+
+    from harvester import vsrf
+
+    now = datetime(2026, 6, 20, 12, 0, tzinfo=UTC)
+    saved = []
+    if saved_end is not None:
+        saved.append(
+            SimpleNamespace(
+                window_from=date(2026, month, 1),
+                window_to=date(2026, month, saved_end),
+                done_at=now - timedelta(hours=age_hours),
+            )
+        )
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+
+    class Connection:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def execute(self, statement):
+            return saved
+
+    class Engine:
+        def connect(self):
+            return Connection()
+
+    calls = []
+
+    def collect(source, case_type, start, end, *args):
+        calls.append((source, case_type, start, end))
+        return {}, False
+
+    monkeypatch.setattr(vsrf, "datetime", Clock)
+    monkeypatch.setattr(vsrf, "CASE_TYPES", ("CIVIL",))
+    monkeypatch.setattr(vsrf, "_closed", collect)
+    monkeypatch.setitem(vsrf.SOURCES, source, (None, None, lambda *args: None, None))
+    vsrf.sweep_listing(
+        source,
+        None,
+        Engine(),
+        None,
+        start=date(2026, month, 1),
+        today=date(2026, 6, 20),
+    )
+    checked = any(call[2] == date(2026, month, 1) for call in calls)
+    assert checked is should_check

@@ -515,7 +515,13 @@ class CourtClient:
                     response = self._client.request(method, url, json=json)
                 except httpx.HTTPError as exc:
                     last_error = exc
-                    log.warning("%s: попытка %d не удалась: %s", host, attempt, exc)
+                    log.warning(
+                        "%s: попытка %d не удалась: %s: %s",
+                        host,
+                        attempt,
+                        type(exc).__name__,
+                        exc,
+                    )
                     self._rotate()
                     continue
 

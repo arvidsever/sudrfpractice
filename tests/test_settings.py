@@ -109,6 +109,34 @@ def test_too_many_requests_is_a_back_off_not_a_strange_page(monkeypatch) -> None
     assert left > 120, "просьба сервера подождать две минуты нас не торопит: отступаем на своё"
 
 
+@pytest.mark.parametrize("kind", ["ConnectTimeout", "ReadTimeout"])
+def test_log_distinguishes_timeout_stage(monkeypatch, kind) -> None:
+    from unittest.mock import Mock
+
+    import httpx
+
+    from harvester import http
+    from harvester.http import CourtClient
+
+    warning = Mock()
+    monkeypatch.setattr(http.log, "warning", warning)
+
+    def timeout(request):
+        raise getattr(httpx, kind)("timed out", request=request)
+
+    with CourtClient(
+        Settings(max_retries=1, source_addresses=[]),
+        bulk=False,
+        client=httpx.Client(transport=httpx.MockTransport(timeout)),
+    ) as client:
+        monkeypatch.setattr(client, "_throttle", lambda host: None)
+        monkeypatch.setattr(client, "back_off", lambda *args: None)
+        with pytest.raises(RuntimeError, match="не удалось получить ответ"):
+            client.get("https://example.org/")
+    template, *args = warning.call_args.args
+    assert f"{kind}: timed out" in template % tuple(args)
+
+
 def test_global_throttle_holds_across_courts(monkeypatch) -> None:
     """Дроссель на хост не ограничивает платформу: десять судов дают десять
     запросов за те же три секунды. Общая пауза считается от последнего

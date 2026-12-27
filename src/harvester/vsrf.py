@@ -25,7 +25,7 @@ import logging
 import re
 import time
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 
 from selectolax.parser import HTMLParser, Node
 from sqlalchemy import Engine, func, select, update
@@ -65,8 +65,7 @@ ECONOMIC_TEXTS_FROM = date(2020, 1, 1)
 #: Откуда начинать окна. Проверено 03.10.2026: раньше актов нет.
 START = date(2005, 1, 1)
 
-#: Свежие окна перепроверяются каждый прогон: ВС публикует с задержкой,
-#: и закрытый вчера месяц сегодня может прирасти актами.
+#: ВС публикует с задержкой, поэтому свежие окна регулярно перепроверяются.
 RECHECK_DAYS = 120
 
 MAX_RUN_HOURS = 6.0
@@ -571,6 +570,8 @@ def sweep_listing(
     save = SOURCES[source][2]
     today = today or date.today()
     fresh = today - timedelta(days=RECHECK_DAYS)
+    now = datetime.now(UTC)
+    current_month = today.replace(day=1)
     collected_total = 0
     unanswered = 0  # подряд: окна, на которых сайт не ответил
 
@@ -578,16 +579,24 @@ def sweep_listing(
     # не идут: связь с арбитражными делами — по номеру из строки акта.
     for case_type in (t for t in CASE_TYPES if source == "acts" or t != "ECONOMIC"):
         with engine.connect() as connection:
-            done = set(
-                connection.execute(
-                    select(vsrf_window.c.window_from).where(
-                        vsrf_window.c.source == source, vsrf_window.c.case_type == case_type
-                    )
-                ).scalars()
-            )
+            done = {
+                row.window_from: row
+                for row in connection.execute(
+                    select(
+                        vsrf_window.c.window_from,
+                        vsrf_window.c.window_to,
+                        vsrf_window.c.done_at,
+                    ).where(vsrf_window.c.source == source, vsrf_window.c.case_type == case_type)
+                )
+            }
         for window_from, window_to in months(start, today):
-            if window_from in done and window_to < fresh:
-                continue
+            previous = done.get(window_from)
+            if previous is not None and previous.window_to == window_to:
+                if window_to < fresh:
+                    continue
+                recheck_hours = 6 if window_from == current_month else 24
+                if previous.done_at >= now - timedelta(hours=recheck_hours):
+                    continue
             if until is not None and time.monotonic() > until:
                 return collected_total
 

@@ -451,6 +451,43 @@ class CourtClient:
         self._cooldown_until[host] = time.monotonic() + seconds
         log.warning("%s: пауза %.0f мин — %s", host, seconds / 60, reason)
 
+    def _check_request(self, url: str, *, ignore_cooldown: bool = False) -> str:
+        host = httpx.URL(url).host
+        left = self.cooldown_left(host)
+        if left > 0 and not ignore_cooldown:
+            raise CourtOnCooldown(f"{host}: ещё {left / 60:.0f} мин паузы")
+        if self.bulk and not within_night_window(self.settings.night_window):
+            start, end = self.settings.night_window
+            raise OutsideCollectionWindow(
+                f"массовый обход разрешён только с {start}:00 до {end}:00"
+            )
+        if self._requests_today.get((host, _today()), 0) >= self.settings.daily_request_cap:
+            raise DailyCapReached(
+                f"{host}: исчерпан дневной потолок ({self.settings.daily_request_cap})"
+            )
+
+        return host
+
+    def get_once(self, url: str) -> Response:
+        """Одна проверка доступности без перехода к авторизации и повторов."""
+        host = self._check_request(url)
+        with host_lock(host):
+            self._throttle(host)
+            key = (host, _today())
+            self._requests_today[key] = self._requests_today.get(key, 0) + 1
+            response = self._client.get(url, follow_redirects=False)
+            log.info("GET %s → %d (%d байт)", url, response.status_code, len(response.content))
+            if response.status_code == 429:
+                self.back_off(host, _cooldown_after_429(response, self.settings), "HTTP 429")
+            elif _looks_throttled(response.content):
+                self.back_off(host, self.settings.cooldown_seconds, "временная недоступность")
+            return Response(
+                url=url,
+                status_code=response.status_code,
+                content=response.content,
+                headers=dict(response.headers),
+            )
+
     def get(
         self, url: str, *, arm_back_off: bool = True, ignore_cooldown: bool = False
     ) -> Response:
@@ -490,19 +527,7 @@ class CourtClient:
         не дался и облегчённый запрос, — иначе пауза встаёт раньше, чем
         мы успели проверить, в чём дело.
         """
-        host = httpx.URL(url).host
-        left = self.cooldown_left(host)
-        if left > 0 and not ignore_cooldown:
-            raise CourtOnCooldown(f"{host}: ещё {left / 60:.0f} мин паузы")
-        if self.bulk and not within_night_window(self.settings.night_window):
-            start, end = self.settings.night_window
-            raise OutsideCollectionWindow(
-                f"массовый обход разрешён только с {start}:00 до {end}:00"
-            )
-        if self._requests_today.get((host, _today()), 0) >= self.settings.daily_request_cap:
-            raise DailyCapReached(
-                f"{host}: исчерпан дневной потолок ({self.settings.daily_request_cap})"
-            )
+        host = self._check_request(url, ignore_cooldown=ignore_cooldown)
 
         last_error: Exception | None = None
         #: Смены адреса выхода из-за отказа. Сами адреса и так чередуются

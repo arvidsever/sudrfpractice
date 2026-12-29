@@ -1,0 +1,10 @@
+[Unit]
+Description=Проверка доступности судебного делопроизводства Запорожского областного суда без входа
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=sudrf
+WorkingDirectory=/srv/sudrfpractice
+ExecStart=/srv/sudrfpractice/.venv/bin/python -m scripts.subject_access
+TimeoutStartSec=9h

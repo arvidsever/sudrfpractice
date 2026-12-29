@@ -161,10 +161,17 @@ VNKOD_LISTINGS = {
 }
 
 
+# Через меню суда наблюдался переход в ЕСИА. Только ежемесячная проверка
+# без авторизации, справочник и существующие задания сохраняются.
+ZAPORIZHZHIA = "oblsud.zpr.sudrf.ru"
+
+
 def subject_enabled(item: Court) -> bool:
     """Наличие капчи в поиске само по себе не доказывает доступность карточек."""
-    return item.level == "subject" and (
-        not item.has_captcha or item.domain in ENABLED_CAPTCHA_SUBJECTS
+    return (
+        item.level == "subject"
+        and item.domain != ZAPORIZHZHIA
+        and (not item.has_captcha or item.domain in ENABLED_CAPTCHA_SUBJECTS)
     )
 
 

@@ -129,3 +129,11 @@ def test_subject_captcha_and_collection_are_separate():
     ):
         assert court(d).has_captcha
         assert not subject_enabled(court(d))
+
+
+def test_zpr_is_listed_but_paused():
+    from harvester.directories import subject_enabled
+
+    item = court("oblsud.zpr.sudrf.ru")
+    assert item.level == "subject"
+    assert not subject_enabled(item)

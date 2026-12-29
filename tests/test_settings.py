@@ -240,3 +240,26 @@ def test_daily_cap_rolls_over_at_midnight(monkeypatch) -> None:
     client.get("https://5kas.sudrf.ru/d")  # назавтра потолок отпустил
 
     assert client.requests_today == {"5kas.sudrf.ru": 1}, "счётчик показывает сегодняшний день"
+
+
+@pytest.mark.parametrize("status", [302, 403, 503])
+def test_get_once_does_not_follow_or_retry(status, monkeypatch):
+    import httpx
+
+    from harvester.http import CourtClient
+
+    url = "https://probe.sudrf.ru/modules.php?name=sud_delo"
+    target = "https://esia.gosuslugi.ru/login"
+    requests = []
+
+    def respond(request):
+        requests.append(str(request.url))
+        return httpx.Response(status, headers={"Location": target}, content=b"test")
+
+    http = httpx.Client(transport=httpx.MockTransport(respond), follow_redirects=True)
+    with CourtClient(client=http) as client:
+        monkeypatch.setattr(client, "_rotate", lambda: pytest.fail("смена адреса"))
+        monkeypatch.setattr(client, "_throttle", lambda host: None)
+        response = client.get_once(url)
+    assert requests == [url]
+    assert response.status_code == status and response.headers["location"] == target

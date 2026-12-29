@@ -3,10 +3,10 @@
 Собирать строку запроса руками нельзя: половина граблей платформы сидит
 именно здесь. Что зафиксировано в этом модуле раз и навсегда:
 
-* **`vnkod` не отправляется никогда.** Полный набор пустых полей из
+* **`vnkod` применяем только для подтверждённой старой формы.** Полный набор пустых полей из
   `sudrfscraper` ломает выдачу именно из-за `&vnkod=`: сервер отвечает 200
   и формой поиска. У КСОЮ винтажного VNKOD-интерфейса нет вовсе.
-* **`Submit` обязателен** и уходит уже в cp1251.
+* **Для типовой формы `Submit` обязателен** и уходит уже в cp1251.
 * **`new` шлём всегда** — у гражданской и уголовной кассации `new=0`
   тихо отдаёт форму поиска.
 * **`delo_id` для перечня берём длинный** (`cartoteka.listing_delo_id`).
@@ -23,7 +23,8 @@ from __future__ import annotations
 from datetime import date
 from enum import Enum
 
-from .directories import Cartoteka, Court
+from .directories import AMUR, VNKOD, Cartoteka, Court
+from .directories import cartoteka as find_cartoteka
 from .encoding import SUBMIT_VALUE, percent_encode
 
 #: Экземпляр базы суда. У КСОЮ он всегда один — см. §3 грамматики.
@@ -74,6 +75,20 @@ def _query(pairs: list[tuple[str, str]]) -> str:
     return "&".join(f"{key}={value}" for key, value in pairs)
 
 
+def vnkod_params(cartoteka_id: str) -> tuple[str, str]:
+    """В апелляции номер производства задаёт _new, а _deloId общий с первой инстанцией."""
+    item = find_cartoteka(cartoteka_id)
+    return {"g2s": "1540005", "u2s": "1540006"}.get(item.id, item.delo_id), item.new
+
+
+def vnkod_card_params(domain: str, cartoteka_id: str) -> tuple[str, str]:
+    # Амурский суд принимает длинный номер в форме, но возвращает короткий в ссылках.
+    if domain == AMUR:
+        item = find_cartoteka(cartoteka_id)
+        return item.delo_id, item.new
+    return vnkod_params(cartoteka_id)
+
+
 def listing_url(
     court: Court,
     cartoteka: Cartoteka,
@@ -85,6 +100,19 @@ def listing_url(
     """URL страницы сплошного перечня дел за окно дат."""
     if page < 1:
         raise ValueError("страницы нумеруются с 1")
+    if code := VNKOD.get(court.domain):
+        delo_id, new = vnkod_params(cartoteka.id)
+        field = {
+            DateAxis.PUBLICATION: "document__publ_date",
+            DateAxis.ENTRY: "case__entry_date",
+            DateAxis.RESULT: "case__result_date",
+        }[axis]
+        return (
+            f"https://{court.domain}/modules.php?name=sud_delo&name_op=r&_page={page}"
+            f"&vnkod={code}&srv_num={SRV_NUM}&_deloId={delo_id}&case__case_type=0"
+            f"&_new={new}&case__vnkod={code}&case__num_build=1"
+            f"&{field}1d={format_date(date_from)}&{field}2d={format_date(date_to)}"
+        )
     field_from, field_to = axis.field_names(cartoteka)
     pairs = [
         ("name", "sud_delo"),
@@ -163,8 +191,8 @@ def card_url(court: Court, case_id: str, case_uid: str, delo_id: str, new: str) 
     return f"https://{court.domain}/modules.php?{_query(pairs)}"
 
 
-def page_count(total: int) -> int:
+def page_count(total: int, page_size: int = PAGE_SIZE) -> int:
     """Сколько страниц у выборки из `total` дел — контроль полноты обхода."""
     if total < 0:
         raise ValueError("отрицательное число дел")
-    return -(-total // PAGE_SIZE)
+    return -(-total // page_size)

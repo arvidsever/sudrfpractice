@@ -150,6 +150,15 @@ class Court:
         return self.domain in CAPTCHA_COURTS
 
 
+# Поля штатной формы и выдачи проверены 29 декабря 2026 года, см. docs/oblsud.md.
+AMUR = "oblsud.amr.sudrf.ru"
+VNKOD = {"oblsud.sam.sudrf.ru": "63OS0000", AMUR: "28OS0000"}
+VNKOD_LISTINGS = {
+    "oblsud.sam.sudrf.ru": ("g1s", "g2s", "u1s", "u2s"),
+    AMUR: ("g2s", "u2s", "p1s", "p2s", "adm1s", "adm2s"),
+}
+
+
 def subject_enabled(item: Court) -> bool:
     """Наличие капчи в поиске само по себе не доказывает доступность карточек."""
     return item.level == "subject" and (

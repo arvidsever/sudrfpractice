@@ -23,6 +23,7 @@ from datetime import date
 from sqlalchemy import Engine, func, text, update
 
 from .db.schema import harvest_task
+from .directories import VNKOD_LISTINGS
 
 log = logging.getLogger("harvester.queue")
 
@@ -49,6 +50,13 @@ def claim(engine: Engine, *, courts: list[str] | None = None):
     if courts:
         conditions.append("court_domain = ANY(:courts)")
         params["courts"] = list(courts)
+    # Старые задания по неподтверждённым картотекам сохраняем до проверки формы.
+    for index, (domain, kinds) in enumerate(VNKOD_LISTINGS.items()):
+        if courts and domain not in courts:
+            continue
+        conditions.append(f"(court_domain <> :domain{index} OR cartoteka_id = ANY(:kinds{index}))")
+        params[f"domain{index}"] = domain
+        params[f"kinds{index}"] = list(kinds)
     statement = text(
         f"""
         UPDATE harvest_task SET status = 'running', attempts = attempts + 1,

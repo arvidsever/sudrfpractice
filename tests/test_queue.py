@@ -273,6 +273,8 @@ def test_database_refusal_does_not_spend_the_attempt(monkeypatch, db_settings) -
     [
         (200, 0, "failed", True, 2),
         (403, 1, "failed", True, 1),
+        (403, 0, "failed", True, 1),
+        (403, 0, "failed", False, 3),
         (200, 1, "failed", True, 3),
         (200, 0, "throttled", True, 1),
         (200, 0, "failed", False, 3),
@@ -323,4 +325,5 @@ def test_queue_defers_unavailable_subject(monkeypatch, code, pages, status, defe
         defer_unavailable=defer,
     )
     assert claim.call_count == complete.call_count == expected
+    assert all(call.kwargs["refund"] == (defer and code == 403) for call in complete.call_args_list)
     assert all(call.kwargs["status"] == status for call in complete.call_args_list)

@@ -173,6 +173,9 @@ def _work_one_court(
             cases_found=result.cases,
             run_id=result.run_id,
             error=result.note,
+            # Отказ в доступе относится ко всему суду. Новая попытка только
+            # при следующем запуске индекса, даже если отказ пришёл на стр. 1.
+            refund=defer_unavailable and result.failure_http_status == 403,
         )
         totals.add(
             cases=result.cases,

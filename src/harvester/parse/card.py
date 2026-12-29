@@ -17,6 +17,8 @@
 
 from __future__ import annotations
 
+import re
+
 from selectolax.parser import HTMLParser, Node
 
 from ..models import Appeal, CaseCard, Hearing, LowerCourt, Participant
@@ -162,7 +164,7 @@ def _participant(row: dict[str, str]) -> Participant | None:
     «Лицо, участвующее в деле (ФИО)» в «СТОРОНАХ» уголовной карточки.
     """
     name = _pick(row, "Фамилия") or _pick(row, "Лицо, участвующее в деле") or ""
-    role = _pick(row, "Вид лица") or ""
+    role = _pick(row, "Вид лица") or _pick(row, "Процессуальный статус") or ""
     if not (name or role):
         return None
     return Participant(
@@ -184,6 +186,59 @@ def parse_card(html: str) -> CaseCard:
     tables = _tables(tree)
 
     card = CaseCard()
+
+    if (vintage := tree.css_first("#tab_content_Case")) is not None:
+        values = _key_values(vintage)
+        for label, field in {
+            **_DETAIL_FIELDS,
+            "Докладчик": "judge",
+            "Председательствующий судья": "judge",
+            "Решение": "result",
+        }.items():
+            if value := values.get(label):
+                setattr(card, field, value)
+        lower = {
+            "court": values.get("Районный суд"),
+            "case_number": values.get("Номер производства по делу в суде 1-ой инстанции"),
+        }
+        if (first := tree.css_first("#tab_content_CourtI")) is not None:
+            info = _key_values(first)
+            lower["court"] = info.get("Суд (судебный участок) первой инстанции") or lower["court"]
+            lower["case_number"] = info.get("Номер дела в первой инстанции") or lower["case_number"]
+        if any(lower.values()):
+            card.lower_court = LowerCourt(**lower)
+        if (table := tree.css_first("#tab_content_PersonList table.none-mobile")) is not None:
+            for row in _grid(table):
+                if participant := _participant(row):
+                    card.participants.append(participant)
+        if (table := tree.css_first("#tab_content_EventList table.none-mobile")) is not None:
+            for row in _grid(table):
+                event = _pick(row, "Наименование события")
+                if event:
+                    card.hearings.append(
+                        Hearing(
+                            event=event,
+                            date=_pick(row, "Дата события"),
+                            time=_pick(row, "Время события"),
+                            place=_pick(row, "Зал судебного заседания"),
+                            result=_pick(row, "Результат события"),
+                            published_at=_pick(row, "Дата размещения"),
+                        )
+                    )
+        for block in tree.css(
+            'div[id^="tab_content_Document"], div[id^="doctab_content_Document"]'
+        ):
+            match = re.fullmatch(
+                r"(?:doc)?tab_content_Document([1-9]\d*)", block.attributes.get("id", "")
+            )
+            if not match:
+                continue
+            for junk in block.css("script, style"):
+                junk.decompose()
+            body = _text_with_paragraphs(block)
+            if body:
+                card.act_texts[int(match.group(1))] = body
+        return card
 
     if (table := tables.get(_DETAILS)) is not None:
         values = _key_values(table)

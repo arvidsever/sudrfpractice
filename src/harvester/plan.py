@@ -5,7 +5,7 @@
 компромисс: у самой крупной картотеки это около 90 страниц, у самой мелкой —
 одна, и в обоих случаях потеря окна стоит недорого.
 
-Число ЗАПРОСОВ от размера окна не зависит — страницы всё равно по 25 записей.
+Число ЗАПРОСОВ от размера окна не зависит — в выдаче по 25 записей (в VNKOD по 20).
 Зависит только зернистость возобновления.
 """
 
@@ -21,7 +21,7 @@ from sqlalchemy.dialects.postgresql import insert
 from .config import Settings
 from .config import settings as default_settings
 from .db.schema import harvest_task
-from .directories import cartoteki_for, harvested_courts
+from .directories import VNKOD_LISTINGS, cartoteki_for, harvested_courts
 from .urls import DateAxis
 
 #: Кассационные суды ОСЮ работают с 01.10.2019 — раньше этой даты дел нет.
@@ -86,6 +86,7 @@ def fill_queue(
         if only_courts is None or court.domain in only_courts
         for cartoteka in cartoteki_for(court)
         if only_cartoteki is None or cartoteka.id in only_cartoteki
+        if court.domain not in VNKOD_LISTINGS or cartoteka.id in VNKOD_LISTINGS[court.domain]
         for window in windows
     ]
 

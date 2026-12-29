@@ -5,7 +5,7 @@
 **неотличимы по тексту**: оба дают `div#error` с «Данных по запросу
 не обнаружено» и не дают таблицы. Поэтому:
 
-* выдачей считается ТОЛЬКО ответ с `table#tablcont`;
+* для типовой формы нужна `table#tablcont`, для VNKOD — `#resultTable table.law-case-table`;
 * «Информация временно недоступна» — отдельный вердикт и повод остановиться,
   а не считать, что дел нет. Придержали ли нас или лежит модуль суда,
   по странице не различить: разметка одна и та же;
@@ -36,7 +36,7 @@ _THROTTLED_MARKER = "Информация временно недоступна"
 class Verdict(Enum):
     """Во что портал разрешил превратить ответ."""
 
-    #: Есть `table#tablcont` — единственное состояние, из которого можно разбирать дела.
+    #: Есть таблица выдачи — единственное состояние, из которого можно разбирать дела.
     LISTING = "listing"
     #: Есть текст «Данных по запросу не обнаружено». Честная пустота ИЛИ кривой
     #: запрос — различить нечем, см. §5. Всегда требует подтверждения.
@@ -72,6 +72,8 @@ class PageState:
     total: int | None = None
     #: Диапазон записей на странице («с 1 по 25») — для сверки пагинации.
     shown_range: tuple[int, int] | None = None
+    #: Размер страницы определяется формой выдачи.
+    page_size: int = 25
 
     @property
     def is_listing(self) -> bool:
@@ -83,9 +85,32 @@ class PageState:
         return self.verdict is Verdict.NO_DATA
 
 
-def classify(html: str) -> PageState:
+def classify(html: str, *, vnkod: bool = False) -> PageState:
     """Определить состояние страницы перечня."""
     tree = HTMLParser(html)
+
+    if vnkod:
+        empty = tree.css_first("#search_results h4")
+        if (
+            empty is not None
+            and empty.text(strip=True) == "Данных по запросу не найдено."
+            and tree.css_first("#resultTable table.law-case-table") is None
+        ):
+            return PageState(verdict=Verdict.NO_DATA, page_size=20)
+
+    if vnkod and tree.css_first("#resultTable table.law-case-table") is not None:
+        counter = tree.css_first("#search_results .lawcase-count")
+        text = counter.text(separator=" ", strip=True) if counter is not None else ""
+        total_match = _COUNTER_RE.search(text)
+        range_match = _RANGE_RE.search(text)
+        return PageState(
+            verdict=Verdict.LISTING,
+            total=int(total_match.group(1)) if total_match else None,
+            shown_range=(
+                (int(range_match.group(1)), int(range_match.group(2))) if range_match else None
+            ),
+            page_size=20,
+        )
 
     if tree.css_first("table#tablcont") is not None:
         total_match = _COUNTER_RE.search(html)
@@ -136,14 +161,16 @@ def check_page_completeness(state: PageState, parsed_rows: int, page: int) -> No
     if state.total is None:
         raise CompletenessError(f"страница {page}: есть таблица, но нет счётчика")
 
-    from .urls import PAGE_SIZE
-
-    expected = min(PAGE_SIZE, max(0, state.total - PAGE_SIZE * (page - 1)))
+    expected = min(state.page_size, max(0, state.total - state.page_size * (page - 1)))
     if parsed_rows != expected:
         raise CompletenessError(
             f"страница {page}: разобрано {parsed_rows} строк, ожидалось {expected} "
             f"(всего по счётчику {state.total})"
         )
+    if state.page_size == 20:
+        start = state.page_size * (page - 1) + 1
+        if expected <= 0 or state.shown_range != (start, start + expected - 1):
+            raise CompletenessError(f"страница {page}: не совпадает диапазон записей")
 
 
 _KIND_RE = re.compile(r"дела\s*-\s*(\w+)")

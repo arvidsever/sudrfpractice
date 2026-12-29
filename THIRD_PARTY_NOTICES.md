@@ -20,6 +20,16 @@
 
 ## Фикстуры публичных судебных порталов
 
+Файлы `samara_vnkod_listing.html`, `samara_vnkod_empty.html` и
+`samara_card_redacted.html` в `tests/fixtures/` воспроизводят сокращённую
+разметку перечня, пустой выдачи и карточки Самарского областного суда
+(`oblsud.sam.sudrf.ru`). Номера, участники и тексты заменены тестовыми.
+Для Амурского областного суда (`oblsud.amr.sudrf.ru`) так же подготовлены
+`amur_vnkod_listing.html` и `amur_card_redacted.html`.
+`zpr_search_refused.html` содержит сообщение об отказе Запорожского
+областного суда (`oblsud.zpr.sudrf.ru`). Источник — раздел судебного
+делопроизводства каждого суда, ответы от 29 декабря 2026 года.
+
 Файлы `tests/fixtures/ksoyu_*.html`, `tests/fixtures/kad_search_fragment.html` и
 `tests/fixtures/captcha_reference.json` содержат сохранённые ответы и эталонные
 данные публичных страниц судебных порталов, используемые для тестов. Фикстура

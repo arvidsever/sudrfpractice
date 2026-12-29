@@ -30,7 +30,7 @@ from .client import open_client
 from .config import Settings
 from .config import settings as default_settings
 from .db import store
-from .directories import Cartoteka, Court
+from .directories import VNKOD, Cartoteka, Court
 from .guards import Verdict, classify, listing_kind, suspect_wrong_delo_id
 from .http import CaptchaNotPassed, CourtOnCooldown, OutsideCollectionWindow, Response
 from .parse.listing import parse_listing
@@ -75,6 +75,8 @@ def harvest_listing(
 
     expected: int | None = None
     hidden_links = False
+    vnkod = court.domain in VNKOD
+    seen_uids: set[str] = set()
     cases = acts = pages_done = 0
     status = "failed"
     note: str | None = None
@@ -120,10 +122,10 @@ def harvest_listing(
 
             while total_pages is None or page <= total_pages:
                 url = listing_url(court, cartoteka, axis, date_from, date_to, page=page)
-                response = client.get_passing_captcha(url)
+                response = client.get(url) if vnkod else client.get_passing_captcha(url)
 
                 html = response.text
-                state = classify(html)
+                state = classify(html, vnkod=vnkod)
                 if response.status_code != 200 or state.verdict is not Verdict.LISTING:
                     failure_http_status = response.status_code
                     failure_verdict = state.verdict
@@ -156,6 +158,10 @@ def harvest_listing(
                 if response.status_code != 200:
                     status = "failed"
                     note = f"страница {page}: HTTP {response.status_code}, {state.verdict.value}"
+                    if response.status_code == 403:
+                        with engine.begin() as connection:
+                            raw_id = store.save_raw_page(connection, record)
+                        note += f", raw_page={raw_id}:{record.path}"
                     log.warning(note)
                     break
 
@@ -175,6 +181,10 @@ def harvest_listing(
                         "Пустая выдача неотличима от кривого запроса — "
                         "нужен контрольный запрос с заведомо непустым окном."
                     )
+                    if state.verdict is Verdict.UNKNOWN:
+                        with engine.begin() as connection:
+                            raw_id = store.save_raw_page(connection, record)
+                        note += f", raw_page={raw_id}:{record.path}"
                     log.warning(note)
                     break
 
@@ -184,7 +194,20 @@ def harvest_listing(
                     cartoteka_id=cartoteka.id,
                     page=page,
                     state=state,
+                    vnkod=vnkod,
                 )
+                if vnkod:
+                    # Старый модуль при чужих полях молча отдаёт всю базу суда.
+                    if axis is DateAxis.PUBLICATION and any(
+                        not row.act_links for row in listing.rows
+                    ):
+                        raise ValueError("выдача VNKOD без ссылок на опубликованные акты")
+                    if expected is not None and listing.total != expected:
+                        raise ValueError("счётчик VNKOD изменился между страницами")
+                    for row in listing.rows:
+                        if not row.case_uid or row.case_uid in seen_uids:
+                            raise ValueError("отсутствующий или повторный идентификатор дела VNKOD")
+                        seen_uids.add(row.case_uid)
 
                 if expected is None:
                     kind = listing_kind(html)
@@ -203,7 +226,7 @@ def harvest_listing(
                         hidden_links = True
 
                     expected = listing.total
-                    total_pages = page_count(expected)
+                    total_pages = page_count(expected, state.page_size)
                     if max_pages is not None:
                         total_pages = min(total_pages, max_pages)
                     log.info(
@@ -232,9 +255,13 @@ def harvest_listing(
 
             else:
                 # Цикл дошёл до конца без break — обход завершён.
-                if max_pages is not None and expected and pages_done < page_count(expected):
+                if (
+                    max_pages is not None
+                    and expected
+                    and pages_done < page_count(expected, state.page_size)
+                ):
                     status = "pilot"
-                    note = f"пилот: {pages_done} страниц из {page_count(expected)}"
+                    note = f"пилот: {pages_done} страниц из {page_count(expected, state.page_size)}"
                 elif expected is not None and cases == expected:
                     status = "complete"
                     if hidden_links:

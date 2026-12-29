@@ -11,7 +11,7 @@ from sqlalchemy import create_engine, func, select
 
 from harvester.config import Settings
 from harvester.db.schema import harvest_task
-from harvester.directories import harvested_courts, subject_enabled
+from harvester.directories import VNKOD_LISTINGS, harvested_courts, subject_enabled
 from harvester.http import claim_harvest_lock
 from harvester.plan import fill_queue
 from harvester.run import run_queue
@@ -25,6 +25,12 @@ def plan_updates(settings: Settings, domains: list[str], end: date) -> int:
     boundaries = (
         select(task.court_domain, func.max(task.window_to).label("last_day"))
         .where(task.axis == DateAxis.PUBLICATION.value, task.court_domain.in_(domains))
+        .where(
+            *(
+                (task.court_domain != domain) | task.cartoteka_id.in_(kinds)
+                for domain, kinds in VNKOD_LISTINGS.items()
+            )
+        )
         .group_by(task.court_domain, task.cartoteka_id)
         .subquery()
     )

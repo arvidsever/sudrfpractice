@@ -20,6 +20,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date
+from urllib.parse import parse_qs, urlsplit
 
 from sqlalchemy import create_engine, select
 from sqlalchemy.dialects.postgresql import insert
@@ -29,15 +30,51 @@ from .config import Settings
 from .config import settings as default_settings
 from .db.schema import act_text, case
 from .db.store import act_for_text, save_card, save_raw_page
+from .directories import AMUR
 from .directories import cartoteka as find_cartoteka
 from .directories import court as find_court
 from .guards import Verdict, classify
 from .http import CourtOnCooldown, cooldown_left, wait_out_cooldown
 from .parse.card import parse_card
 from .raw import RawStore
-from .urls import card_url
+from .urls import card_url, vnkod_card_params
 
 log = logging.getLogger("harvester.cards")
+
+
+def _card_request_url(court, cartoteka, row) -> str:
+    """Использовать ссылку винтажной выдачи только для её дела и суда."""
+    saved = getattr(row, "card_url", None)
+    if saved and "_deloId" in saved:
+        try:
+            delo_id, new = vnkod_card_params(court.domain, cartoteka.id)
+            parts = urlsplit(saved)
+            query = parse_qs(parts.query, keep_blank_values=True)
+            valid = (
+                parts.scheme == "https"
+                and parts.netloc == court.domain
+                and parts.path == "/modules.php"
+                and not parts.fragment
+                and query.get("name") == ["sud_delo"]
+                and query.get("name_op") == ["case"]
+                and (
+                    ("_id" not in query and row.case_id is None)
+                    if court.domain == AMUR
+                    else bool(row.case_id) and query.get("_id") == [row.case_id]
+                )
+                and query.get("_uid") == [row.case_uid]
+                and bool(row.case_uid)
+                and query.get("_deloId") == [delo_id]
+                and query.get("_new") == [new]
+                and "_doc" not in query
+            )
+        except ValueError:
+            valid = False
+        if not valid:
+            raise ValueError("неверная ссылка на карточку")
+        return saved
+    return card_url(court, row.case_id, row.case_uid, cartoteka.listing_delo_id, cartoteka.new)
+
 
 #: Ниже этого числа знаков текст считается подозрительным: кассационные
 #: акты — тысячи знаков. Короткий ответ значит, что мы получили не акт.
@@ -79,7 +116,7 @@ def pending_cards(
     conditions = [
         case.c.court_domain == court_domain,
         case.c.card_fetched_at.is_(None),
-        case.c.case_id.is_not(None),
+        case.c.card_url.is_not(None) if court_domain == AMUR else case.c.case_id.is_not(None),
         case.c.case_uid.is_not(None),
     ]
     if cartoteka_id is not None:
@@ -90,7 +127,15 @@ def pending_cards(
         conditions.append(case.c.decision_date >= since)
 
     query = (
-        select(case.c.id, case.c.case_id, case.c.case_uid, case.c.cartoteka_id, case.c.case_number)
+        select(
+            case.c.id,
+            case.c.case_id,
+            case.c.case_uid,
+            case.c.cartoteka_id,
+            case.c.case_number,
+            case.c.card_url,
+            case.c.act_published,
+        )
         .where(*conditions)
         .order_by(case.c.decision_date.desc().nullslast(), case.c.id.desc())
     )
@@ -132,10 +177,8 @@ def collect_cards(
             if until is not None and time.monotonic() > until:
                 break
             cartoteka = find_cartoteka(row.cartoteka_id)
-            url = card_url(
-                court, row.case_id, row.case_uid, cartoteka.listing_delo_id, cartoteka.new
-            )
             try:
+                url = _card_request_url(court, cartoteka, row)
                 response = client.get(url)
             except CourtOnCooldown as exc:
                 # Суд отдыхает — остальные его карточки ждать не будут, иначе
@@ -171,6 +214,15 @@ def collect_cards(
                 log.warning("%s: карточка вернула HTTP %s", court_domain, response.status_code)
                 continue
             card = parse_card(html)
+            if (
+                url == getattr(row, "card_url", None)
+                and "_deloId" in url
+                and row.act_published is True
+                and not any(len(text) >= MIN_PLAUSIBLE_LENGTH for text in card.act_texts.values())
+            ):
+                failed += 1
+                log.warning("%s: вкладка акта не содержит текста", court_domain)
+                continue
             if not any(card.model_dump().values()):
                 failed += 1
                 log.warning("%s: ответ не содержит распознанных данных карточки", court_domain)
@@ -303,7 +355,11 @@ def make_probe(
         row = rows[0]
         court = find_court(domain)
         cartoteka = find_cartoteka(row.cartoteka_id)
-        url = card_url(court, row.case_id, row.case_uid, cartoteka.listing_delo_id, cartoteka.new)
+        try:
+            url = _card_request_url(court, cartoteka, row)
+        except ValueError:
+            log.warning("%s: неверная ссылка на карточку", domain)
+            return False
         with open_client(court, settings=settings, bulk=True) as client:
             response = client.get(url, arm_back_off=False, ignore_cooldown=True)
         return classify(response.text).verdict is not Verdict.THROTTLED

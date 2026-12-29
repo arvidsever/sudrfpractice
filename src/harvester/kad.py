@@ -239,10 +239,24 @@ def _connection_reset(exc: BaseException) -> bool:
     """httpx и httpcore оборачивают системный сброс соединения."""
     import errno
 
-    while exc is not None:
-        if isinstance(exc, OSError) and exc.errno == errno.ECONNRESET:
+    import httpcore
+
+    pending = [exc]
+    seen = set()
+    while pending:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        if isinstance(current, OSError) and current.errno == errno.ECONNRESET:
             return True
-        exc = exc.__cause__
+        if current.__cause__ is not None:
+            pending.append(current.__cause__)
+        # httpcore может передать исходную системную ошибку через args.
+        if isinstance(current, (httpx.NetworkError, httpcore.NetworkError)):
+            pending.extend(arg for arg in current.args if isinstance(arg, BaseException))
+            if not current.__suppress_context__ and current.__context__ is not None:
+                pending.append(current.__context__)
     return False
 
 

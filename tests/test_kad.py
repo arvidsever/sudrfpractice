@@ -618,6 +618,21 @@ def _wrapped_connection_reset():
     return error
 
 
+def _httpcore_connection_reset(kind):
+    import httpcore
+
+    core_error = getattr(httpcore, kind)(ConnectionResetError(errno.ECONNRESET, "reset"))
+    error = getattr(httpx, kind)(str(core_error))
+    error.__cause__ = core_error
+    return error
+
+
+def _unrelated_error_during_reset():
+    error = RuntimeError("unrelated error")
+    error.__context__ = ConnectionResetError(errno.ECONNRESET, "reset")
+    return error
+
+
 @pytest.mark.parametrize(
     "error",
     [
@@ -625,6 +640,8 @@ def _wrapped_connection_reset():
         httpx.ReadTimeout("timeout"),
         ConnectionResetError(errno.ECONNRESET, "Connection reset by peer"),
         _wrapped_connection_reset(),
+        _httpcore_connection_reset("ConnectError"),
+        _httpcore_connection_reset("ReadError"),
     ],
 )
 def test_one_missing_card_does_not_block_later_cases_and_is_retryable(error) -> None:
@@ -694,7 +711,7 @@ def test_three_consecutive_card_failures_back_off_across_chunks_and_reset_on_suc
             self.asked.append(case_id)
             if case_id != case_ids[1]:
                 if mixed and case_id == case_ids[3]:
-                    raise _wrapped_connection_reset()
+                    raise _httpcore_connection_reset("ConnectError")
                 raise CardNotFound("404")
             return []
 
@@ -703,6 +720,40 @@ def test_three_consecutive_card_failures_back_off_across_chunks_and_reset_on_suc
         fetch_docs(session, engine, chunk=1)
 
     assert session.asked == case_ids
+    assert backoffs == [(HOST, 60, "КАД не отдал карточку")]
+    engine.dispose()
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        httpx.ConnectError("[Errno 111] Connection refused"),
+        httpx.ReadError("unrelated connection error"),
+        httpx.ConnectError("[Errno 104] Connection reset by peer"),
+        RuntimeError("[Errno 104] Connection reset by peer"),
+        _unrelated_error_during_reset(),
+    ],
+)
+def test_other_card_errors_still_back_off(error) -> None:
+    from types import SimpleNamespace
+
+    from harvester.http import CourtOnCooldown
+    from harvester.kad import HOST
+
+    engine = _kad_docs_sqlite(2)
+    backoffs = []
+
+    class Session:
+        client = SimpleNamespace(
+            settings=SimpleNamespace(cooldown_seconds=60),
+            back_off=lambda *args: backoffs.append(args),
+        )
+
+        def card_instances(self, case_id):
+            raise error
+
+    with pytest.raises(CourtOnCooldown):
+        fetch_docs(Session(), engine, chunk=1)
     assert backoffs == [(HOST, 60, "КАД не отдал карточку")]
     engine.dispose()
 

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from datetime import date
 
+import pytest
 from sqlalchemy import create_engine, select
 
 from harvester import queue as task_queue
@@ -265,3 +266,61 @@ def test_database_refusal_does_not_spend_the_attempt(monkeypatch, db_settings) -
         rows = set(connection.execute(select(harvest_task.c.status, harvest_task.c.attempts)))
     engine.dispose()
     assert rows == {("pending", 0)}
+
+
+@pytest.mark.parametrize(
+    ("code", "pages", "status", "defer", "expected"),
+    [
+        (200, 0, "failed", True, 2),
+        (403, 1, "failed", True, 1),
+        (200, 1, "failed", True, 3),
+        (200, 0, "throttled", True, 1),
+        (200, 0, "failed", False, 3),
+    ],
+)
+def test_queue_defers_unavailable_subject(monkeypatch, code, pages, status, defer, expected):
+    import threading
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from harvester import run as runner
+    from harvester.guards import Verdict
+    from harvester.harvest import HarvestResult
+
+    task = SimpleNamespace(
+        court_domain="test",
+        cartoteka_id="g",
+        axis="publication",
+        window_from=date(2026, 1, 1),
+        window_to=date(2026, 1, 2),
+    )
+    result = HarvestResult(
+        1,
+        None,
+        0,
+        0,
+        pages,
+        status,
+        failure_http_status=code,
+        failure_verdict=Verdict.THROTTLED if status == "throttled" else Verdict.UNKNOWN,
+    )
+    claim, complete = Mock(return_value=task), Mock()
+    monkeypatch.setattr(runner.task_queue, "claim", claim)
+    monkeypatch.setattr(runner.task_queue, "complete", complete)
+    monkeypatch.setattr(runner, "cooldown_left", lambda domain: 0)
+    monkeypatch.setattr(runner, "wait_out_cooldown", lambda *args: True)
+    monkeypatch.setattr(runner, "find_court", lambda domain: domain)
+    monkeypatch.setattr(runner, "find_cartoteka", lambda code: code)
+    monkeypatch.setattr(runner, "harvest_listing", lambda *args, **kwargs: result)
+    runner._work_one_court(
+        None,
+        "test",
+        runner.RunTotals(),
+        None,
+        True,
+        3,
+        threading.Event(),
+        defer_unavailable=defer,
+    )
+    assert claim.call_count == complete.call_count == expected
+    assert all(call.kwargs["status"] == status for call in complete.call_args_list)

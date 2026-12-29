@@ -49,6 +49,8 @@ class HarvestResult:
     pages: int
     status: str
     note: str | None = None
+    failure_http_status: int | None = None
+    failure_verdict: Verdict | None = None
 
 
 def harvest_listing(
@@ -76,6 +78,8 @@ def harvest_listing(
     cases = acts = pages_done = 0
     status = "failed"
     note: str | None = None
+    failure_http_status: int | None = None
+    failure_verdict: Verdict | None = None
 
     with engine.begin() as connection:
         run_id = store.open_run(
@@ -120,6 +124,9 @@ def harvest_listing(
 
                 html = response.text
                 state = classify(html)
+                if response.status_code != 200 or state.verdict is not Verdict.LISTING:
+                    failure_http_status = response.status_code
+                    failure_verdict = state.verdict
                 if state.verdict in (Verdict.CAPTCHA_GATE, Verdict.CAPTCHA_UNCONFIRMED):
                     status = "failed"
                     note = f"страница {page}: {state.verdict.value}"
@@ -288,4 +295,6 @@ def harvest_listing(
         pages=pages_done,
         status=status,
         note=note,
+        failure_http_status=failure_http_status,
+        failure_verdict=failure_verdict,
     )

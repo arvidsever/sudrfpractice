@@ -23,6 +23,7 @@ from .config import settings as default_settings
 from .directories import cartoteka as find_cartoteka
 from .directories import court as find_court
 from .directories import harvested_courts
+from .guards import Verdict
 from .harvest import harvest_listing
 from .http import (
     CourtOnCooldown,
@@ -80,11 +81,15 @@ def _work_one_court(
     stop: threading.Event,
     *,
     yield_on_pause: bool = False,
+    defer_unavailable: bool = False,
 ) -> str | None:
     """Обойти окна суда. `yield_on_pause` — суд на паузе не ждать, а вернуть
     `"paused"`: поток возьмёт другой суд, этот вернётся в конец очереди."""
     done = 0
+    unknown_first_pages = 0
     while not stop.is_set() and (limit is None or done < limit):
+        if defer_unavailable and cooldown_left(domain) > 0:
+            return None
         if yield_on_pause and cooldown_left(domain) > 0:
             return "paused"
         if not wait_out_cooldown(domain, stop):
@@ -130,6 +135,8 @@ def _work_one_court(
             # 20.08 из десяти судов к утру работал один.
             task_queue.complete(engine, task, status="throttled", error=str(exc), refund=True)
             totals.add(throttled=True)
+            if defer_unavailable:
+                return None
             if cooldown_left(domain) <= 0:
                 # Пауза не проставлена — ждать нечего и незачем: без этой
                 # проверки поток брал бы то же окно по кругу. Статус
@@ -138,6 +145,7 @@ def _work_one_court(
                 return
             continue
         except OperationalError as exc:
+            unknown_first_pages = 0
             # База не дала подключения — окно не виновато. 16.10.2026 отказ
             # «remaining connection slots are reserved» за минуту списал все
             # три попытки у 5 700 окон, и они молча выпали из очереди.
@@ -146,6 +154,7 @@ def _work_one_court(
             stop.wait(30)
             continue
         except Exception as exc:  # noqa: BLE001 — одно окно не должно ронять прогон
+            unknown_first_pages = 0
             log.exception(
                 "%s %s %s: окно не собралось",
                 task.court_domain,
@@ -172,6 +181,23 @@ def _work_one_court(
             throttled=result.status == "throttled",
         )
         done += 1
+        if defer_unavailable:
+            if (
+                result.status == "failed"
+                and result.pages == 0
+                and result.failure_http_status == 200
+                and result.failure_verdict is Verdict.UNKNOWN
+            ):
+                unknown_first_pages += 1
+            else:
+                unknown_first_pages = 0
+            if (
+                result.status == "throttled"
+                or result.failure_http_status == 403
+                or unknown_first_pages >= 2
+            ):
+                log.info("%s: суд отложен до следующего прогона", domain)
+                return None
 
 
 def run_queue(
@@ -181,6 +207,7 @@ def run_queue(
     bulk: bool = True,
     limit_per_court: int | None = None,
     max_hours: float = 6.0,
+    defer_unavailable: bool = False,
 ) -> RunTotals:
     """Обойти очередь. Возвращает итоги прогона.
 
@@ -218,7 +245,15 @@ def run_queue(
                     return
                 domain = pending.pop(0)
             outcome = _work_one_court(
-                engine, domain, totals, settings, bulk, limit_per_court, stop, yield_on_pause=True
+                engine,
+                domain,
+                totals,
+                settings,
+                bulk,
+                limit_per_court,
+                stop,
+                yield_on_pause=True,
+                defer_unavailable=defer_unavailable,
             )
             if outcome != "paused":
                 continue

@@ -80,7 +80,11 @@ def main() -> int:
     # В первом проходе даём каждому суду очередь на восемь свежих картотек,
     # прежде чем крупные архивы займут оставшееся время.
     totals = run_queue(
-        settings=settings, only_courts=domains, max_hours=1.25, limit_per_court=8 if added else 16
+        settings=settings,
+        only_courts=domains,
+        max_hours=1.25,
+        limit_per_court=8 if added else 16,
+        defer_unavailable=True,
     )
     logging.info("Суды субъектов: %s", totals)
     return 0

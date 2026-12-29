@@ -60,7 +60,11 @@ def test_index_uses_shared_lock_and_only_eligible_subjects(monkeypatch):
         c.domain for c in subject_index.harvested_courts() if subject_index.subject_enabled(c)
     }
     run.assert_called_once_with(
-        settings=settings, only_courts=domains, max_hours=1.25, limit_per_court=8
+        settings=settings,
+        only_courts=domains,
+        max_hours=1.25,
+        limit_per_court=8,
+        defer_unavailable=True,
     )
     plan.return_value = 0
     assert subject_index.main() == 0

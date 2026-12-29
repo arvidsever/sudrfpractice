@@ -182,7 +182,18 @@ def test_paused_court_goes_to_the_back_and_the_thread_takes_another(
     order: list[str] = []
     paused = {"9ap.sudrf.ru"}  # первый в очереди и на паузе — один раз
 
-    def work(engine, domain, totals, settings, bulk, limit, stop, *, yield_on_pause=False):
+    def work(
+        engine,
+        domain,
+        totals,
+        settings,
+        bulk,
+        limit,
+        stop,
+        *,
+        yield_on_pause=False,
+        defer_unavailable=False,
+    ):
         order.append(domain)
         if domain in paused:
             paused.discard(domain)

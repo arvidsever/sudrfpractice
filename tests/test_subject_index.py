@@ -82,3 +82,19 @@ def test_new_court_does_not_repeat_other_courts_archive(db_settings, monkeypatch
     assert subject_index.plan_updates(db_settings, [late], date(2026, 10, 16)) == 8
     assert subject_index.plan_updates(db_settings, [first, late, new], end) == 4 * 8 + 8
     assert subject_index.plan_updates(db_settings, [first, late, new], end) == 0
+
+
+def test_amur_plans_only_publications(db_settings, monkeypatch):
+    from harvester.directories import AMUR
+
+    monkeypatch.setattr(settings, "harvest_levels", ("subject",))
+    end = date(2026, 12, 28)
+    assert subject_index.plan_updates(db_settings, [AMUR], end) == 8
+    assert subject_index.plan_updates(db_settings, [AMUR], end) == 0
+    engine = create_engine(db_settings.database_url)
+    t = harvest_task.c
+    with engine.connect() as conn:
+        rows = conn.execute(select(t.cartoteka_id, t.axis).where(t.court_domain == AMUR)).all()
+    engine.dispose()
+    assert ("g1s", "publication") in rows
+    assert {axis for _, axis in rows} == {"publication"}

@@ -152,10 +152,12 @@ class Court:
 
 # Поля штатной формы и выдачи проверены 29 декабря 2026 года, см. docs/oblsud.md.
 AMUR = "oblsud.amr.sudrf.ru"
-VNKOD = {"oblsud.sam.sudrf.ru": "63OS0000", AMUR: "28OS0000"}
+SAMARA = "oblsud.sam.sudrf.ru"
+VNKOD = {SAMARA: "63OS0000", AMUR: "28OS0000"}
 VNKOD_LISTINGS = {
-    "oblsud.sam.sudrf.ru": ("g1s", "g2s", "u1s", "u2s"),
-    AMUR: ("g2s", "u2s", "p1s", "p2s", "adm1s", "adm2s"),
+    # Обе инстанции КАС входят в g1s и g2s.
+    SAMARA: ("g1s", "g2s", "u1s", "u2s", "adm1s", "adm2s"),
+    AMUR: ("g1s", "g2s", "u1s", "u2s", "p1s", "p2s", "adm1s", "adm2s"),
 }
 
 

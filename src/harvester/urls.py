@@ -23,7 +23,7 @@ from __future__ import annotations
 from datetime import date
 from enum import Enum
 
-from .directories import AMUR, VNKOD, Cartoteka, Court
+from .directories import AMUR, SAMARA, VNKOD, Cartoteka, Court
 from .directories import cartoteka as find_cartoteka
 from .encoding import SUBMIT_VALUE, percent_encode
 
@@ -82,6 +82,9 @@ def vnkod_params(cartoteka_id: str) -> tuple[str, str]:
 
 
 def vnkod_card_params(domain: str, cartoteka_id: str) -> tuple[str, str]:
+    # В Самаре КАС находится в общей гражданской картотеке.
+    if domain == SAMARA and cartoteka_id in ("p1s", "p2s"):
+        return ("1540005", "0" if cartoteka_id == "p1s" else "5")
     # Амурский суд принимает длинный номер в форме, но возвращает короткий в ссылках.
     if domain == AMUR:
         item = find_cartoteka(cartoteka_id)

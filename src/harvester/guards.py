@@ -58,6 +58,8 @@ class Verdict(Enum):
     THROTTLED = "throttled"
     #: Портал выводит служебную диагностику вместо дел.
     PORTAL_ERROR = "portal_error"
+    #: Служебная страница ГАС с отказом типа B при HTTP 403.
+    REQUEST_REFUSED_B = "request_refused_b"
     #: Отсутствие или ошибка идентификатора не доказывают неверное прочтение кода.
     CAPTCHA_UNCONFIRMED = "captcha_unconfirmed"
     #: Ответ вообще не похож ни на одно из известных состояний — новая вёрстка,
@@ -85,9 +87,15 @@ class PageState:
         return self.verdict is Verdict.NO_DATA
 
 
-def classify(html: str, *, vnkod: bool = False) -> PageState:
+def classify(html: str, *, vnkod: bool = False, http_status: int | None = None) -> PageState:
     """Определить состояние страницы перечня."""
     tree = HTMLParser(html)
+
+    if http_status == 403 and (
+        "Данный запрос некорректен, просьба изменить параметры запроса (B)"
+        in " ".join(tree.text(separator=" ").split())
+    ):
+        return PageState(verdict=Verdict.REQUEST_REFUSED_B)
 
     if vnkod:
         empty = tree.css_first("#search_results h4")

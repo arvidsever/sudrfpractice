@@ -11,6 +11,7 @@ import contextlib
 import fcntl
 import logging
 import os
+import re
 import threading
 import time
 from collections.abc import Callable
@@ -281,11 +282,16 @@ class Response:
 
     @property
     def text(self) -> str:
-        # ГАС отдаёт cp1251, ВС РФ — UTF-8, и заголовком ни тот ни другой
+        # ГАС обычно отдаёт cp1251, ВС РФ — UTF-8, и заголовком ни тот ни другой
         # кодировку не объявляет. Решаем по платформе: 03.10.2026 выдача ВС,
         # прочитанная как cp1251, превратила номера в «РђРџР›26-18Р”», и ни одна
         # подпись поля не нашлась — у всех «дел» пропали УИД и даты.
         if platform_of(httpx.URL(self.url).host) in ("vsrf", "ksrf", "kad"):
+            return self.content.decode("utf-8", errors="replace")
+        # Страница отказа ГАС объявляет UTF-8 в HTML, а не в заголовке.
+        if self.status_code == 403 and re.search(
+            rb"<meta\b[^>]*\bcharset\s*=\s*[\"']?utf-8\b", self.content, re.IGNORECASE
+        ):
             return self.content.decode("utf-8", errors="replace")
         return decode(self.content)
 

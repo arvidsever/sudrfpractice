@@ -9,18 +9,29 @@ import pytest
 from sqlalchemy import create_engine, func, select
 
 from harvester import queue
-from harvester.cards import collect_cards
+from harvester.cards import _card_request_url, collect_cards
 from harvester.config import settings
 from harvester.db.schema import act, act_text, case, harvest_task, raw_page
+from harvester.db.store import save_case
 from harvester.directories import VNKOD_LISTINGS, cartoteka, court
 from harvester.harvest import harvest_listing
 from harvester.http import CourtClient, Response
+from harvester.models import CaseRow
 from harvester.plan import fill_queue
 from harvester.urls import DateAxis
 
 FIXTURES = Path(__file__).parent / "fixtures"
 SAM = "oblsud.sam.sudrf.ru"
 WINDOW = date(2026, 12, 21), date(2026, 12, 25)
+
+
+def test_refusal_encoding_depends_on_declared_charset_and_status():
+    html = (FIXTURES / "zpr_search_refused.html").read_text()
+    url = "https://oblsud.zpr.sudrf.ru/modules.php"
+    assert Response(url, 403, html.encode("utf-8")).text == html
+    old_html = html.replace('<meta charset="utf-8">', "")
+    assert Response(url, 403, old_html.encode("cp1251")).text == old_html
+    assert Response(url, 200, html.encode("cp1251")).text == html
 
 
 def page(start, stop):
@@ -115,6 +126,7 @@ def test_refusal_archived(db_settings, monkeypatch):
         bulk=False,
     )
     assert result.status == "failed" and result.failure_http_status == 403
+    assert result.failure_verdict.value == "request_refused_b"
     engine = create_engine(db_settings.database_url)
     with engine.connect() as conn:
         row = conn.execute(select(raw_page)).one()
@@ -143,7 +155,63 @@ def test_old_unverified_tasks_remain_pending(db_settings, monkeypatch):
     engine.dispose()
 
 
-@pytest.mark.parametrize("kind", ["g2s", "p1s"])
+@pytest.mark.parametrize(
+    ("source", "number", "destination", "new"),
+    [("g1s", "3а-101/2026", "p1s", "0"), ("g2s", "33а-101/2026", "p2s", "5")],
+)
+def test_samara_combined_listing_preserves_card_and_updates_existing_case(
+    db_settings, source, number, destination, new
+):
+    url = (
+        f"https://{SAM}/modules.php?name=sud_delo&name_op=case"
+        f"&_id=101&_uid=11111111-1111-1111-1111-111111111111"
+        f"&_deloId=1540005&_caseType=0&_new={new}&srv_num=1"
+    )
+    row = CaseRow(
+        case_number="33-101/2026",
+        case_id="101",
+        case_uid="11111111-1111-1111-1111-111111111111",
+        card_url=url,
+    )
+    engine = create_engine(db_settings.database_url)
+    with engine.begin() as conn:
+        case_id = save_case(conn, row, court_domain=SAM, cartoteka_id=source)
+        assert (
+            conn.execute(select(case.c.cartoteka_id).where(case.c.id == case_id)).scalar_one()
+            == source
+        )
+        row.case_number = number
+        assert save_case(conn, row, court_domain=SAM, cartoteka_id=source) == case_id
+        saved = conn.execute(select(case).where(case.c.id == case_id)).one()
+        assert saved.cartoteka_id == destination
+        assert _card_request_url(court(SAM), cartoteka(destination), saved) == url
+    engine.dispose()
+
+
+@pytest.mark.parametrize(
+    ("domain", "source", "number", "expected"),
+    [
+        (SAM, "g1s", "3а-1/2026", "p1s"),
+        (SAM, "g2s", "33а-1/2026", "p2s"),
+        (SAM, "g1s", "3а1/2026", "g1s"),
+        (SAM, "g1s", "33а-1/2026", "g1s"),
+        (SAM, "g2s", "33-1/2026", "g2s"),
+        ("oblsud.amr.sudrf.ru", "g1s", "3а-1/2026", "g1s"),
+    ],
+)
+def test_case_classification_is_limited_to_samara_combined_listings(
+    domain, source, number, expected
+):
+    from unittest.mock import MagicMock
+
+    conn = MagicMock()
+    row = CaseRow(case_number=number, case_uid="test-uid")
+    save_case(conn, row, court_domain=domain, cartoteka_id=source)
+    statement = conn.execute.call_args.args[0]
+    assert statement.compile().params["cartoteka_id"] == expected
+
+
+@pytest.mark.parametrize("kind", ["g2s", "p1s", "u1s"])
 def test_amur_uid_only(db_settings, monkeypatch, kind):
     from harvester.directories import AMUR
     from harvester.parse.card import parse_card
@@ -163,9 +231,9 @@ def test_amur_uid_only(db_settings, monkeypatch, kind):
         else:
             assert query["case__vnkod"] == ["28OS0000"]
             html = (FIXTURES / "amur_vnkod_listing.html").read_text()
-            if kind == "p1s":
+            if kind in ("p1s", "u1s"):
                 html = (
-                    html.replace("_deloId=5", "_deloId=41")
+                    html.replace("_deloId=5", "_deloId=" + cartoteka(kind).delo_id)
                     .replace("_new=5", "_new=0")
                     .replace(
                         "<td>Судебные", "<td>Дата вступления<br>в законную силу</td><td>Судебные"
@@ -186,3 +254,33 @@ def test_amur_uid_only(db_settings, monkeypatch, kind):
     assert result.status == "complete" and result.cases == 1
     cards = collect_cards(AMUR, settings=db_settings, limit=1, with_act=True, bulk=False)
     assert cards.cards == cards.texts == 1
+
+
+@pytest.mark.parametrize(
+    ("kind", "delo_id", "prefix"), [("adm1s", "1502001", "12"), ("adm2s", "1513001", "21")]
+)
+def test_samara_koap(db_settings, monkeypatch, kind, delo_id, prefix):
+    assert kind in VNKOD_LISTINGS[SAM]
+
+    def get(self, url, **kwargs):
+        query = parse_qs(urlsplit(url).query)
+        assert query["_deloId"] == [delo_id] and query["_new"] == ["0"]
+        html = (
+            page(1, 20)
+            .replace("_deloId=1540005", "_deloId=" + delo_id)
+            .replace("_new=5", "_new=0")
+            .replace(">33-", ">" + prefix + "-")
+        )
+        return Response(url=url, status_code=200, content=html.encode("cp1251"))
+
+    monkeypatch.setattr(CourtClient, "get", get)
+    result = harvest_listing(
+        court(SAM),
+        cartoteka(kind),
+        DateAxis.PUBLICATION,
+        *WINDOW,
+        settings=db_settings,
+        bulk=False,
+        max_pages=1,
+    )
+    assert result.status == "pilot" and result.cases == result.acts == 20

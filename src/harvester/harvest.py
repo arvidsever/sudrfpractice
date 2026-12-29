@@ -125,7 +125,7 @@ def harvest_listing(
                 response = client.get(url) if vnkod else client.get_passing_captcha(url)
 
                 html = response.text
-                state = classify(html, vnkod=vnkod)
+                state = classify(html, vnkod=vnkod, http_status=response.status_code)
                 if response.status_code != 200 or state.verdict is not Verdict.LISTING:
                     failure_http_status = response.status_code
                     failure_verdict = state.verdict

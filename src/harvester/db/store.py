@@ -15,6 +15,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.engine import Connection
 
 from ..dates import parse as parse_date
+from ..directories import SAMARA
 from ..models import CaseCard, CaseRow
 from ..raw import RawRecord
 from .schema import (
@@ -53,6 +54,12 @@ def save_case(connection: Connection, row: CaseRow, *, court_domain: str, cartot
     Ключ — пара (суд, УИД). Номер дела для этого не годится: он повторяется
     между судами и меняет вид («8Г-…» и «[88-…]» в одной ячейке).
     """
+    # В Самаре гражданские дела и дела по КАС публикуются общей выдачей.
+    if court_domain == SAMARA:
+        if cartoteka_id == "g1s" and row.case_number.startswith("3а-"):
+            cartoteka_id = "p1s"
+        elif cartoteka_id == "g2s" and row.case_number.startswith("33а-"):
+            cartoteka_id = "p2s"
     values = {
         "court_domain": court_domain,
         "cartoteka_id": cartoteka_id,

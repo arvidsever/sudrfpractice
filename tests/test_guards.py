@@ -59,6 +59,13 @@ def test_unknown_page_is_not_silently_accepted() -> None:
     assert classify("<html><body>что-то новое</body></html>").verdict is Verdict.UNKNOWN
 
 
+def test_refusal_b_requires_http_403() -> None:
+    html = "<body>Данный запрос некорректен,\n просьба изменить параметры запроса (B)</body>"
+    assert classify(html, http_status=403).verdict is Verdict.REQUEST_REFUSED_B
+    assert classify(html, http_status=200).verdict is Verdict.UNKNOWN
+    assert classify("<body>Другая ошибка</body>", http_status=403).verdict is Verdict.UNKNOWN
+
+
 def test_completeness_accepts_full_page() -> None:
     check_page_completeness(PageState(Verdict.LISTING, total=530), parsed_rows=25, page=1)
 

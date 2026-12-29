@@ -13,8 +13,7 @@
 идентификатор дела:»), а не по CSS-классам: у тех хеш-суффиксы
 (`CaseStyle_case_item__dMbr2`), и меняются они при каждой выкладке сайта.
 
-Экономическая коллегия не собирается — решение владельца 03.10.2026:
-это две трети актов, а нам нужна общая юрисдикция.
+Акты экономической коллегии собираются вместе с другими актами ВС.
 """
 
 from __future__ import annotations
@@ -22,10 +21,12 @@ from __future__ import annotations
 import io
 import json
 import logging
+import os
 import re
 import time
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
 
 from selectolax.parser import HTMLParser, Node
 from sqlalchemy import Engine, func, select, update
@@ -506,12 +507,17 @@ SOURCES = {
 
 
 def _collect(source, case_type, start, end, client, engine, store) -> tuple[dict, int | None]:
-    build_url, parse, _, key = SOURCES[source]
+    build_url, parse, save, key = SOURCES[source]
     rows: dict = {}
     total = None
     page = 0
     while True:
-        response = client.get(build_url(case_type, start, end, page))
+        try:
+            response = client.get(build_url(case_type, start, end, page))
+        except RuntimeError:
+            if rows:
+                save(engine, case_type, list(rows.values()))
+            raise
         _save_raw(engine, store, response, "vsrf_listing")
         try:
             listing = listing_page(response.text)
@@ -525,8 +531,7 @@ def _collect(source, case_type, start, end, client, engine, store) -> tuple[dict
         total = listing.total
         rows.update({key(row): row for row in parse(listing.content)})
         # Кончилась выдача — по признаку сайта или по пустой странице.
-        # Не по «нет наших строк»: страница экономической коллегии
-        # своих строк не даёт, а за ней могут идти наши.
+        # Наличие строк экономической коллегии не означает конец выдачи.
         if listing.last or not _items(listing.content):
             return rows, total
         page += 1
@@ -554,6 +559,90 @@ def _closed(source, case_type, start, end, client, engine, store) -> tuple[dict,
     return {**rows, **left, **right}, left_ok and right_ok
 
 
+def _window_due(previous, window_from: date, window_to: date, today: date) -> bool:
+    if previous is None or previous.window_to != window_to:
+        return True
+    if window_to < today - timedelta(days=RECHECK_DAYS):
+        return False
+    hours = 6 if window_from == today.replace(day=1) else 24
+    return previous.done_at < datetime.now(UTC) - timedelta(hours=hours)
+
+
+def _process_window(source, case_type, window_from, window_to, client, engine, store) -> int:
+    rows, ok = _closed(source, case_type, window_from, window_to, client, engine, store)
+    SOURCES[source][2](engine, case_type, list(rows.values()))
+    if ok:
+        statement = insert(vsrf_window).values(
+            source=source,
+            case_type=case_type,
+            window_from=window_from,
+            window_to=window_to,
+            total=len(rows),
+        )
+        with engine.begin() as connection:
+            connection.execute(
+                statement.on_conflict_do_update(
+                    index_elements=["source", "case_type", "window_from"],
+                    set_={
+                        "window_to": statement.excluded.window_to,
+                        "total": statement.excluded.total,
+                        "done_at": func.now(),
+                    },
+                )
+            )
+    else:
+        log.warning(
+            "%s %s %s: не сошлось со счётчиком, собрано %d — окно не закрыто",
+            source,
+            case_type,
+            window_from,
+            len(rows),
+        )
+    return sum(1 for row in rows.values() if source == "acts" or not row.economic)
+
+
+def _run_listing_windows(tasks, known, client, engine, store, today, until, result, state=None):
+    from .http import CourtOnCooldown, DailyCapReached
+
+    unanswered = 0
+    for source, kind, window_from, window_to, next_pair in tasks:
+        if until is not None and time.monotonic() > until:
+            return
+        if not _window_due(known.get((source, kind, window_from)), window_from, window_to, today):
+            continue
+        if state is not None:
+            if client.cooldown_left(DOMAIN) > 0:
+                raise CourtOnCooldown(f"{DOMAIN}: ещё пауза")
+            state.parent.mkdir(parents=True, exist_ok=True)
+            temporary = state.with_suffix(".pending")
+            temporary.write_text(" ".join(next_pair), encoding="utf-8")
+            temporary.replace(state)
+        try:
+            result[source] += _process_window(
+                source, kind, window_from, window_to, client, engine, store
+            )
+        except (CourtOnCooldown, DailyCapReached):
+            raise
+        except ValueError as exc:
+            log.warning("%s %s %s: %s — окно не закрыто", source, kind, window_from, exc)
+            continue
+        except RuntimeError as exc:
+            unanswered += 1
+            if "не удалось получить ответ" not in str(exc) or unanswered >= 3:
+                raise
+            log.warning("%s %s %s: %s — окно не закрыто", source, kind, window_from, exc)
+            continue
+        unanswered = 0
+
+
+def _known_listing_windows(engine):
+    with engine.connect() as connection:
+        return {
+            (row.source, row.case_type, row.window_from): row
+            for row in connection.execute(select(vsrf_window))
+        }
+
+
 def sweep_listing(
     source: str,
     client,
@@ -564,95 +653,57 @@ def sweep_listing(
     today: date | None = None,
     until: float | None = None,
 ) -> int:
-    """Пройти окна выдачи по месяцам. Окно закрывается, только если
-    собранное сошлось со счётчиком сайта: молчаливый недосбор здесь
-    ловится так же, как у КСОЮ, — сверкой, а не аккуратностью."""
-    save = SOURCES[source][2]
+    """Пройти окна одного источника и закрыть только сверенные со счётчиком."""
     today = today or date.today()
-    fresh = today - timedelta(days=RECHECK_DAYS)
-    now = datetime.now(UTC)
-    current_month = today.replace(day=1)
-    collected_total = 0
-    unanswered = 0  # подряд: окна, на которых сайт не ответил
+    known = _known_listing_windows(engine)
+    tasks = (
+        (source, kind, window_from, window_to, None)
+        for kind in CASE_TYPES
+        if source == "acts" or kind != "ECONOMIC"
+        for window_from, window_to in months(start, today)
+    )
+    result = {source: 0}
+    _run_listing_windows(tasks, known, client, engine, store, today, until, result)
+    return result[source]
 
-    # Производства СКЭС — ссылки в КАД без УИД, их миллионы, и в базу они
-    # не идут: связь с арбитражными делами — по номеру из строки акта.
-    for case_type in (t for t in CASE_TYPES if source == "acts" or t != "ECONOMIC"):
-        with engine.connect() as connection:
-            done = {
-                row.window_from: row
-                for row in connection.execute(
-                    select(
-                        vsrf_window.c.window_from,
-                        vsrf_window.c.window_to,
-                        vsrf_window.c.done_at,
-                    ).where(vsrf_window.c.source == source, vsrf_window.c.case_type == case_type)
-                )
-            }
-        for window_from, window_to in months(start, today):
-            previous = done.get(window_from)
-            if previous is not None and previous.window_to == window_to:
-                if window_to < fresh:
-                    continue
-                recheck_hours = 6 if window_from == current_month else 24
-                if previous.done_at >= now - timedelta(hours=recheck_hours):
-                    continue
-            if until is not None and time.monotonic() > until:
-                return collected_total
 
-            try:
-                rows, ok = _closed(source, case_type, window_from, window_to, client, engine, store)
-            except ValueError as exc:
-                # Непонятное окно остаётся открытым, прогон идёт дальше:
-                # одно окно не должно останавливать остальные и тексты.
-                log.warning("%s %s %s: %s — окно не закрыто", source, case_type, window_from, exc)
-                continue
-            except RuntimeError as exc:
-                # Сайт не ответил на одном окне. 08.10.2026 прогон дважды
-                # падал целиком — раз на 502, раз на таймауте — после двух
-                # с половиной часов работы, и оба раза шло письмо. Разовый
-                # сбой сайта — не поломка сбора: окно остаётся открытым.
-                # Три окна подряд — сайт лежит, и тогда падаем с тревогой.
-                unanswered += 1
-                if "не удалось получить ответ" not in str(exc) or unanswered >= 3:
-                    raise
-                log.warning("%s %s %s: %s — окно не закрыто", source, case_type, window_from, exc)
-                continue
-            unanswered = 0
-            total = len(rows) if ok else None
-
-            save(engine, case_type, list(rows.values()))
-            collected_total += sum(
-                1 for row in rows.values() if not getattr(row, "economic", False)
-            )
-            if ok:
-                statement = insert(vsrf_window).values(
-                    source=source,
-                    case_type=case_type,
-                    window_from=window_from,
-                    window_to=window_to,
-                    total=total,
-                )
-                with engine.begin() as connection:
-                    connection.execute(
-                        statement.on_conflict_do_update(
-                            index_elements=["source", "case_type", "window_from"],
-                            set_={
-                                "window_to": statement.excluded.window_to,
-                                "total": statement.excluded.total,
-                                "done_at": func.now(),
-                            },
-                        )
-                    )
-            else:
-                log.warning(
-                    "%s %s %s: не сошлось со счётчиком и по дням, собрано %d — окно не закрыто",
-                    source,
-                    case_type,
-                    window_from,
-                    len(rows),
-                )
-    return collected_total
+def sweep_listings(
+    client,
+    engine: Engine,
+    store: RawStore,
+    *,
+    start: date,
+    until: float,
+    state: Path,
+    result: dict[str, int],
+) -> None:
+    """Сначала свежие месяцы всех разделов, затем более ранние."""
+    pairs = [
+        (source, kind)
+        for source in ("acts", "claims")
+        for kind in CASE_TYPES
+        if source == "acts" or kind != "ECONOMIC"
+    ]
+    try:
+        offset = pairs.index(tuple(state.read_text(encoding="utf-8").strip().split(" ")))
+    except (OSError, ValueError):
+        offset = 0
+    ordered = pairs[offset:] + pairs[:offset]
+    today = date.today()
+    tasks = (
+        (
+            source,
+            kind,
+            window_from,
+            window_to,
+            pairs[(pairs.index((source, kind)) + 1) % len(pairs)],
+        )
+        for window_from, window_to in reversed(list(months(start, today)))
+        for source, kind in ordered
+    )
+    _run_listing_windows(
+        tasks, _known_listing_windows(engine), client, engine, store, today, until, result, state
+    )
 
 
 def fetch_texts(
@@ -764,8 +815,19 @@ def sweep(
 
     with CourtClient(settings, bulk=True) as client:
         try:
+            if only == "listings":
+                state = Path(os.environ.get("STATE_DIRECTORY", settings.raw_root))
+                sweep_listings(
+                    client,
+                    engine,
+                    store,
+                    start=start,
+                    until=until,
+                    state=state / "vsrf-listings-next",
+                    result=result,
+                )
             for source in ("acts", "claims"):
-                if only in (None, "listings", source):
+                if only in (None, source):
                     result[source] = sweep_listing(
                         source, client, engine, store, start=start, until=until
                     )

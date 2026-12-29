@@ -630,6 +630,8 @@ def test_recent_listing_rechecks_only_when_due(
     if saved_end is not None:
         saved.append(
             SimpleNamespace(
+                source=source,
+                case_type="CIVIL",
                 window_from=date(2026, month, 1),
                 window_to=date(2026, month, saved_end),
                 done_at=now - timedelta(hours=age_hours),
@@ -675,3 +677,134 @@ def test_recent_listing_rechecks_only_when_due(
     )
     checked = any(call[2] == date(2026, month, 1) for call in calls)
     assert checked is should_check
+
+
+def test_listings_resume_with_next_pair_after_timeout(monkeypatch, tmp_path):
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+
+    from harvester import vsrf
+    from harvester.http import CourtOnCooldown
+
+    class Date(date):
+        @classmethod
+        def today(cls):
+            return cls(2026, 12, 27)
+
+    current = SimpleNamespace(window_to=date(2026, 12, 27), done_at=datetime.now(UTC))
+    known = {("acts", "CIVIL", date(2026, 12, 1)): current}
+    monkeypatch.setattr(vsrf, "date", Date)
+    monkeypatch.setattr(vsrf, "CASE_TYPES", ("CIVIL", "ECONOMIC"))
+    monkeypatch.setattr(vsrf, "_known_listing_windows", lambda engine: known)
+    calls = []
+
+    class Client:
+        blocked = False
+
+        def cooldown_left(self, host):
+            return 60 if self.blocked else 0
+
+    client = Client()
+
+    def fail(source, kind, start, end, *args):
+        calls.append((source, kind, start))
+        client.blocked = True
+        raise CourtOnCooldown("paused")
+
+    monkeypatch.setattr(vsrf, "_process_window", fail)
+    state = tmp_path / "next"
+    kwargs = dict(start=date(2026, 11, 1), until=float("inf"), state=state)
+    with pytest.raises(CourtOnCooldown):
+        vsrf.sweep_listings(client, None, None, result={"acts": 0, "claims": 0}, **kwargs)
+    assert calls == [("acts", "ECONOMIC", date(2026, 12, 1))]
+    assert state.read_text() == "claims CIVIL"
+    client.blocked = False
+    with pytest.raises(CourtOnCooldown):
+        vsrf.sweep_listings(client, None, None, result={"acts": 0, "claims": 0}, **kwargs)
+    assert calls[-1] == ("claims", "CIVIL", date(2026, 12, 1))
+    assert state.read_text() == "acts CIVIL"
+    with pytest.raises(CourtOnCooldown):
+        vsrf.sweep_listings(client, None, None, result={"acts": 0, "claims": 0}, **kwargs)
+    assert state.read_text() == "acts CIVIL"
+
+
+def test_collect_saves_rows_before_second_page_failure(monkeypatch):
+    from types import SimpleNamespace
+
+    from harvester import vsrf
+
+    saved = []
+    row = SimpleNamespace(pdf_id=123)
+    monkeypatch.setattr(vsrf, "_save_raw", lambda *args: None)
+    monkeypatch.setattr(
+        vsrf, "listing_page", lambda text: SimpleNamespace(total=2, content="x", last=False)
+    )
+    monkeypatch.setattr(vsrf, "_items", lambda content: [1])
+    monkeypatch.setitem(
+        vsrf.SOURCES,
+        "acts",
+        (
+            lambda *args: "url",
+            lambda html: [row],
+            lambda engine, kind, rows: saved.extend(rows),
+            lambda item: item.pdf_id,
+        ),
+    )
+
+    class Client:
+        calls = 0
+
+        def get(self, url):
+            self.calls += 1
+            if self.calls == 2:
+                raise RuntimeError("network")
+            return _Response("page", url)
+
+    with pytest.raises(RuntimeError, match="network"):
+        vsrf._collect("acts", "CIVIL", date(2026, 1, 1), date(2026, 1, 31), Client(), None, None)
+    assert saved == [row]
+
+
+def test_listings_process_recent_month_first_and_keep_counts(monkeypatch, tmp_path):
+    from harvester import vsrf
+    from harvester.http import CourtOnCooldown
+
+    class Date(date):
+        @classmethod
+        def today(cls):
+            return cls(2026, 12, 27)
+
+    class Client:
+        def cooldown_left(self, host):
+            return 0
+
+    calls = []
+
+    def process(source, kind, start, end, *args):
+        calls.append((source, kind, start))
+        if len(calls) == 4:
+            raise CourtOnCooldown("paused")
+        return 2
+
+    monkeypatch.setattr(vsrf, "date", Date)
+    monkeypatch.setattr(vsrf, "CASE_TYPES", ("CIVIL", "ECONOMIC"))
+    monkeypatch.setattr(vsrf, "_known_listing_windows", lambda engine: {})
+    monkeypatch.setattr(vsrf, "_process_window", process)
+    result = {"acts": 0, "claims": 0}
+    with pytest.raises(CourtOnCooldown):
+        vsrf.sweep_listings(
+            Client(),
+            None,
+            None,
+            start=date(2026, 11, 1),
+            until=float("inf"),
+            state=tmp_path / "next",
+            result=result,
+        )
+    assert calls == [
+        ("acts", "CIVIL", date(2026, 12, 1)),
+        ("acts", "ECONOMIC", date(2026, 12, 1)),
+        ("claims", "CIVIL", date(2026, 12, 1)),
+        ("acts", "CIVIL", date(2026, 11, 1)),
+    ]
+    assert result == {"acts": 4, "claims": 2}

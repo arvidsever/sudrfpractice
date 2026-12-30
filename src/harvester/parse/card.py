@@ -263,7 +263,7 @@ def parse_card(html: str) -> CaseCard:
             if person is not None:
                 card.participants.append(person)
 
-    if (table := tables.get(_HEARINGS)) is not None:
+    if (table := tables.get(_HEARINGS) or tables.get("ДВИЖЕНИЕ ДЕЛА")) is not None:
         for row in _grid(table):
             event = _pick(row, "Наименование события") or ""
             if not event:

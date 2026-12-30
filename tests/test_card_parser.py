@@ -131,3 +131,14 @@ def test_act_text_keeps_paragraphs_but_fields_do_not(case_card: str) -> None:
     card = parse_card(case_card)
     fields = [card.judge, card.result, *(p.name for p in card.participants)]
     assert all("\n" not in value for value in fields if value), "перевод строки в поле карточки"
+
+
+def test_lnr_card_published_without_act():
+    from pathlib import Path
+
+    html = (Path(__file__).parent / "fixtures/lnr_card_redacted.html").read_text()
+    card = parse_card(html)
+    assert card.decision_date == "12.02.2026"
+    assert card.hearings[0].event == "Судебное заседание"
+    assert card.hearings[0].published_at == "13.02.2026"
+    assert not card.has_act_text

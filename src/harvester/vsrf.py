@@ -813,7 +813,7 @@ def sweep(
     until = time.monotonic() + max_hours * 3600
     result = {"acts": 0, "claims": 0, "texts": 0}
 
-    with CourtClient(settings, bulk=True) as client:
+    with CourtClient(settings, bulk=True, keepalive_expiry=75) as client:
         try:
             if only == "listings":
                 state = Path(os.environ.get("STATE_DIRECTORY", settings.raw_root))

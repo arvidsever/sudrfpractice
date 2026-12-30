@@ -313,6 +313,7 @@ class CourtClient:
         captcha: object | None = None,
         captcha_form_url: object | None = None,
         client_factory: Callable[[str | None], httpx.Client] | None = None,
+        keepalive_expiry: float | None = None,
     ):
         """`bulk=True` — режим массового обхода: он и только он обязан идти
         в ночное окно. Единичный диагностический запрос под это правило
@@ -340,6 +341,8 @@ class CourtClient:
         self._last_request = _LAST_REQUEST
         self._requests_today = _REQUESTS_TODAY
         self._client_factory = client_factory
+        self._keepalive_expiry = keepalive_expiry
+        self._idle_clients: dict[str | None, httpx.Client] = {}
         #: Чужой клиент без способа его пересобрать — смены адреса не будет:
         #: подменить его нашим значило бы потерять и заголовки, и туннель
         #: (КС РФ ходит через обратный туннель с мака).
@@ -358,6 +361,17 @@ class CourtClient:
         source = active_source(self.settings.source_addresses)
         if self._client_factory is not None:
             return self._client_factory(source)
+        limits = (
+            {
+                "limits": httpx.Limits(
+                    max_connections=1,
+                    max_keepalive_connections=1,
+                    keepalive_expiry=self._keepalive_expiry,
+                )
+            }
+            if self._keepalive_expiry is not None
+            else {}
+        )
         return httpx.Client(
             headers={
                 "User-Agent": self.settings.user_agent,
@@ -366,10 +380,11 @@ class CourtClient:
             },
             timeout=self.settings.request_timeout_seconds,
             follow_redirects=True,
-            transport=httpx.HTTPTransport(local_address=source) if source else None,
+            transport=httpx.HTTPTransport(local_address=source, **limits) if source else None,
+            **limits,
         )
 
-    def _rotate(self) -> bool:
+    def _rotate(self, *, keep_connection: bool = False) -> bool:
         """Сменить адрес круга. `False` — менять нечего: адрес один или их нет.
 
         Клиент под новый адрес собирается лениво, в `_sync_client`, — на
@@ -378,23 +393,29 @@ class CourtClient:
         """
         if not self._rebuildable:
             return False
-        return rotate_source(self.settings.source_addresses)
+        rotated = rotate_source(self.settings.source_addresses)
+        if rotated and keep_connection and self._keepalive_expiry is not None:
+            self._client.cookies.clear()
+            self._idle_clients[self._client_source] = self._client
+        return rotated
 
     def _sync_client(self) -> None:
         """Собрать клиент под текущий адрес круга, если тот сменился.
 
-        Чередование адресов (`docs/ethics.md`) меняет адрес каждый запрос,
-        поэтому клиент пересобирается ровно на смене адреса. Чужой клиент без
-        фабрики не подменяется: у него свои заголовки и туннель (КС РФ).
+        При разрешённом повторном использовании берём клиент этого адреса
+        из пула, иначе пересобираем. Чужой клиент без фабрики не подменяется.
         """
         if not self._rebuildable:
             return
         source = active_source(self.settings.source_addresses)
         if source == self._client_source:
+            if self._idle_clients.get(source) is self._client:
+                self._idle_clients.pop(source)
             return
-        with contextlib.suppress(Exception):
-            self._client.close()
-        self._client = self._build_client()
+        if self._idle_clients.get(self._client_source) is not self._client:
+            with contextlib.suppress(Exception):
+                self._client.close()
+        self._client = self._idle_clients.pop(source, None) or self._build_client()
         self._client_source = source
         log.warning("адрес выхода: %s", source)
 
@@ -405,7 +426,14 @@ class CourtClient:
         self.close()
 
     def close(self) -> None:
-        self._client.close()
+        try:
+            self._client.close()
+        finally:
+            for client in self._idle_clients.values():
+                if client is not self._client:
+                    with contextlib.suppress(Exception):
+                        client.close()
+            self._idle_clients.clear()
 
     def _throttle(self, host: str) -> None:
         """Выдержать обе паузы: на этот суд и на платформу целиком.
@@ -584,7 +612,12 @@ class CourtClient:
                     return Response(
                         url=url, status_code=response.status_code, content=response.content
                     )
-                if arm_back_off and _looks_throttled(response.content):
+                throttled = (
+                    _looks_throttled(response.content)
+                    if arm_back_off or self._keepalive_expiry is not None
+                    else False
+                )
+                if arm_back_off and throttled:
                     if rotations < max_rotations and self._rotate():
                         rotations += 1
                         continue
@@ -602,7 +635,7 @@ class CourtClient:
                     )
                     self._rotate()
                     continue
-                self._rotate()
+                self._rotate(keep_connection=200 <= response.status_code < 300 and not throttled)
                 return Response(url=url, status_code=response.status_code, content=response.content)
 
         if last_error is not None:

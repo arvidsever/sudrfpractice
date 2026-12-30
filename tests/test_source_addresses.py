@@ -96,3 +96,74 @@ def test_foreign_client_is_not_silently_replaced(monkeypatch) -> None:
     with pytest.raises(CourtOnCooldown):
         client.get("https://5kas.sudrf.ru/modules.php")
     assert http_module.active_source(ADDRESSES) == ADDRESSES[0], "адрес не сменился"
+
+
+def test_keepalive_reuses_clients_by_source_without_cookies(monkeypatch):
+    settings = _fresh_state(monkeypatch, ADDRESSES)
+    created = []
+    seen = []
+
+    def factory(source):
+        def handler(request):
+            seen.append((source, request.headers.get("cookie")))
+            return httpx.Response(200, request=request, headers={"set-cookie": "session=test"})
+
+        client = httpx.Client(transport=httpx.MockTransport(handler))
+        created.append(client)
+        return client
+
+    with CourtClient(settings, client_factory=factory, keepalive_expiry=75) as client:
+        for _ in range(4):
+            assert client.get("https://www.vsrf.ru/").status_code == 200
+        assert seen == [
+            ("10.0.0.1", None),
+            ("10.0.0.2", None),
+            ("10.0.0.3", None),
+            ("10.0.0.1", None),
+        ]
+        assert len(created) == 3
+    assert all(item.is_closed for item in created)
+
+
+@pytest.mark.parametrize("failure", [429, "timeout", "throttled"])
+def test_keepalive_discards_client_after_failure(monkeypatch, failure):
+    settings = _fresh_state(monkeypatch, ADDRESSES)
+    created = []
+
+    def factory(source):
+        def handler(request):
+            if source == ADDRESSES[0]:
+                if failure == "timeout":
+                    raise httpx.ConnectTimeout("timeout", request=request)
+                if failure == "throttled":
+                    return httpx.Response(
+                        200, request=request, content=http_module._THROTTLE_MARKER
+                    )
+                return httpx.Response(429, request=request)
+            return httpx.Response(200, request=request)
+
+        client = httpx.Client(transport=httpx.MockTransport(handler))
+        created.append(client)
+        return client
+
+    with CourtClient(settings, client_factory=factory, keepalive_expiry=75) as client:
+        assert client.get("https://www.vsrf.ru/").status_code == 200
+        assert created[0].is_closed
+    assert all(item.is_closed for item in created)
+
+
+def test_keepalive_configures_transport_limit(monkeypatch):
+    settings = _fresh_state(monkeypatch, ADDRESSES)
+    constructed = []
+
+    def transport(**kwargs):
+        constructed.append(kwargs)
+        return httpx.MockTransport(lambda request: httpx.Response(200, request=request))
+
+    monkeypatch.setattr(httpx, "HTTPTransport", transport)
+    with CourtClient(settings, keepalive_expiry=75) as client:
+        assert client.get("https://www.vsrf.ru/").status_code == 200
+    assert constructed[0]["local_address"] == ADDRESSES[0]
+    limits = constructed[0]["limits"]
+    assert limits.keepalive_expiry == 75
+    assert limits.max_connections == limits.max_keepalive_connections == 1

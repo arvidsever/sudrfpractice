@@ -78,6 +78,8 @@ SEARCH_CAP = 1000
 #: Как часто перепроверять счётчик закрытого окна: дела старой регистрации
 #: попадают в выдачу суда, когда доходят до него.
 RECOUNT_DAYS = 7
+# Последние месяцы чаще пополняются новыми инстанциями.
+RECENT_RECOUNT_DAYS = 3
 #: Как часто перечитывать документы дела, пока у нашей инстанции нет итога.
 REFETCH_DAYS = 14
 # После трёх карточек без ответа подряд отступаем, как при сбое выдачи ВС РФ.
@@ -229,6 +231,10 @@ class Blocked(RuntimeError):
 
 class CardNotFound(RuntimeError):
     """Отдельная карточка недоступна, но это не доказывает отказ всего КАД."""
+
+
+class CardServerError(RuntimeError):
+    """Ошибка сервера при запросе отдельной карточки."""
 
 
 class PdfTimeout(TimeoutError):
@@ -667,6 +673,16 @@ class KadSession:
             message = f"{HOST}: карточка {response.status_code}"
             if response.status_code == 404:
                 raise CardNotFound(message)
+            if response.status_code == 500:
+                delay = _retry_after(response)
+                if delay:
+                    self.client.back_off(
+                        HOST,
+                        max(delay, self.client.settings.cooldown_seconds),
+                        "HTTP 500 Retry-After",
+                    )
+                    raise CourtOnCooldown(f"{HOST}: HTTP 500, отступаем")
+                raise CardServerError(message)
             raise RuntimeError(message)
         html = response.text
         instances = []
@@ -864,10 +880,9 @@ def sweep_search(
     today: date | None = None,
     until: float | None = None,
 ) -> int:
-    """Окна по месяцам регистрации. Закрытое окно перепроверяется раз
-    в `RECOUNT_DAYS` одним запросом счётчика: вырос — собирается заново."""
+    """Закрытое окно перепроверяется одним запросом счётчика."""
     today = today or date.today()
-    stale = datetime.now(UTC) - timedelta(days=RECOUNT_DAYS)
+    now = datetime.now(UTC)
     stored = checked = 0
     with engine.connect() as connection:
         known_windows = {
@@ -884,7 +899,9 @@ def sweep_search(
             known = known_windows.get((court, start_day))
             if known is None or known.window_to != end_day:
                 priority.append((-start_day.toordinal(), court, start_day, end_day, known))
-            elif known.done_at <= stale:
+            elif known.done_at <= now - timedelta(
+                days=RECENT_RECOUNT_DAYS if start_day >= recent_from else RECOUNT_DAYS
+            ):
                 queue = recent if start_day >= recent_from else archive
                 queue.append((known.done_at.timestamp(), court, start_day, end_day, known))
     windows = sorted(priority)
@@ -1038,9 +1055,9 @@ def fetch_docs(session, engine: Engine, *, until: float | None = None, chunk: in
             except (CourtOnCooldown, DailyCapReached, Blocked):
                 raise
             except Exception as exc:  # noqa: BLE001
-                if isinstance(exc, (CardNotFound, httpx.TimeoutException)) or _connection_reset(
-                    exc
-                ):
+                if isinstance(
+                    exc, (CardNotFound, CardServerError, httpx.TimeoutException)
+                ) or _connection_reset(exc):
                     unavailable_cards.add(row.case_id)
                     consecutive_unavailable += 1
                     log.warning(

@@ -13,6 +13,7 @@ from sqlalchemy import create_engine, func, select
 
 from harvester.kad import (
     CardNotFound,
+    CardServerError,
     _ms_date,
     fetch_docs,
     parse_search,
@@ -359,6 +360,13 @@ def test_card_404_is_distinguished_from_block_and_other_statuses(monkeypatch) ->
 
     responses = [
         SimpleNamespace(status_code=404, text="Not Found"),
+        SimpleNamespace(status_code=500, text="Internal Server Error", headers={}),
+        SimpleNamespace(
+            status_code=500, text="Internal Server Error", headers={"Retry-After": "10"}
+        ),
+        SimpleNamespace(
+            status_code=500, text="Internal Server Error", headers={"Retry-After": "600"}
+        ),
         SimpleNamespace(status_code=404, text="Доступ заблокирован"),
         SimpleNamespace(status_code=451, text="Доступ заблокирован"),
         SimpleNamespace(status_code=429, text="Too Many Requests", headers={"Retry-After": "600"}),
@@ -383,13 +391,23 @@ def test_card_404_is_distinguished_from_block_and_other_statuses(monkeypatch) ->
 
     with pytest.raises(CardNotFound):
         session.card_instances(uid(1))
+    with pytest.raises(CardServerError):
+        session.card_instances(uid(1))
+    with pytest.raises(CourtOnCooldown):
+        session.card_instances(uid(1))
+    with pytest.raises(CourtOnCooldown):
+        session.card_instances(uid(1))
     for _ in range(2):
         with pytest.raises(RuntimeError) as error:
             session.card_instances(uid(1))
         assert not isinstance(error.value, CardNotFound)
     with pytest.raises(CourtOnCooldown):
         session.card_instances(uid(1))
-    assert backoffs == [(HOST, 600, "HTTP 429")]
+    assert backoffs == [
+        (HOST, 60, "HTTP 500 Retry-After"),
+        (HOST, 600, "HTTP 500 Retry-After"),
+        (HOST, 600, "HTTP 429"),
+    ]
 
 
 def test_browser_and_card_count_share_cooldown_and_daily_cap() -> None:
@@ -637,6 +655,7 @@ def _unrelated_error_during_reset():
     "error",
     [
         CardNotFound("404"),
+        CardServerError("500"),
         httpx.ReadTimeout("timeout"),
         ConnectionResetError(errno.ECONNRESET, "Connection reset by peer"),
         _wrapped_connection_reset(),
@@ -711,6 +730,8 @@ def test_three_consecutive_card_failures_back_off_across_chunks_and_reset_on_suc
             self.asked.append(case_id)
             if case_id != case_ids[1]:
                 if mixed and case_id == case_ids[3]:
+                    raise CardServerError("500")
+                if mixed and case_id == case_ids[4]:
                     raise _httpcore_connection_reset("ConnectError")
                 raise CardNotFound("404")
             return []
@@ -1091,6 +1112,52 @@ def test_search_prioritizes_new_windows_and_alternates_recent_and_archive(monkey
         date(2024, 12, 1),
         date(2025, 1, 1),
     ]
+
+
+def test_recount_interval_depends_on_registration_month(monkeypatch):
+    from contextlib import nullcontext
+    from datetime import UTC, datetime, timedelta
+    from types import SimpleNamespace
+
+    from sqlalchemy.sql import Select
+
+    from harvester import kad
+
+    today = date(2026, 12, 27)
+    now = datetime.now(UTC)
+    ages = {
+        date(2026, 11, 1): 2,
+        date(2025, 1, 1): 4,
+        date(2024, 12, 1): 4,
+        date(2024, 11, 1): 8,
+    }
+    known = [
+        SimpleNamespace(
+            court_tag="SIP",
+            window_from=day,
+            window_to=day,
+            total=0,
+            done_at=now - timedelta(days=age),
+        )
+        for day, age in ages.items()
+    ]
+    connection = SimpleNamespace(
+        execute=lambda statement: known if isinstance(statement, Select) else None
+    )
+    engine = SimpleNamespace(
+        connect=lambda: nullcontext(connection), begin=lambda: nullcontext(connection)
+    )
+    calls = []
+    monkeypatch.setattr(kad, "COURTS", ("SIP",))
+    monkeypatch.setattr(kad, "months", lambda start, end: ((day, day) for day in ages))
+    monkeypatch.setattr(
+        kad,
+        "_search_with_retry",
+        lambda session, court, start, end: calls.append(start) or _Response(page(0, [])),
+    )
+    monkeypatch.setattr(kad, "_save_raw", lambda *args: None)
+    assert sweep_search(None, engine, None, today=today) == 0
+    assert calls == [date(2025, 1, 1), date(2024, 11, 1)]
 
 
 def test_changed_window_reuses_first_page_and_counts_only_inserted(

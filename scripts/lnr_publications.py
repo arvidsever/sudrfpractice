@@ -1,9 +1,10 @@
-"""Разовая проверка открытых карточек ВС ЛНР. Не изменяет очередь и базу."""
+"""Проверка открытых карточек ВС ЛНР без изменения очереди и базы."""
 
 import argparse
 import logging
 import time
-from datetime import date
+from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 from selectolax.parser import HTMLParser
 
@@ -16,7 +17,7 @@ from harvester.parse.schedule import DOMAIN, parse_schedule
 from harvester.urls import format_date
 
 
-def check_day(client: CourtClient, day: date) -> dict[str, int]:
+def check_day(client: CourtClient, day: date, *, stop_on_text: bool = False) -> dict[str, int]:
     """По одному делу из каждого раздела. Пустая выборка не доказывает отсутствия актов."""
     url = f"https://{DOMAIN}/modules.php?name=sud_delo&srv_num=1&H_date={format_date(day)}"
     response = client.get_once(url)
@@ -49,25 +50,65 @@ def check_day(client: CourtClient, day: date) -> dict[str, int]:
         checked.add(kind)
         decisions += bool(card.decision_date and card.result)
         texts += sum(len(body.strip()) >= MIN_PLAUSIBLE_LENGTH for body in card.act_texts.values())
+        if texts and stop_on_text:
+            break
     return dict(
         cases=len(rows), linked=len(linked), cards=len(checked), decisions=decisions, texts=texts
     )
 
 
-def main() -> None:
+def monthly_days(today: date) -> tuple[date, date]:
+    """Вторники за шесть и девять недель до последнего вторника."""
+    tuesday = today - timedelta(days=(today.weekday() - 1) % 7)
+    return tuesday - timedelta(weeks=6), tuesday - timedelta(weeks=9)
+
+
+def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("day", type=date.fromisoformat, help="Дата заседаний в формате ГГГГ-ММ-ДД")
+    parser.add_argument(
+        "day", nargs="?", type=date.fromisoformat, help="Дата заседаний в формате ГГГГ-ММ-ДД"
+    )
+    parser.add_argument("--monthly", action="store_true", help="Проверить два прошлых вторника")
     args = parser.parse_args()
+    if args.monthly == bool(args.day):
+        parser.error("укажите дату или --monthly")
+    days = (
+        monthly_days(datetime.now(ZoneInfo("Europe/Moscow")).date())
+        if args.monthly
+        else (args.day,)
+    )
     settings = Settings().model_copy(update={"source_addresses": []})
-    logging.basicConfig(level=logging.INFO)
-    claim_harvest_lock(settings, wait=True)
-    time.sleep(settings.min_delay_seconds)
+    logging.basicConfig(level=logging.WARNING)
+    log = logging.getLogger(__name__)
+    log.setLevel(logging.INFO)
+    day = None
     try:
-        with CourtClient(settings, bulk=False) as client:
-            print(check_day(client, args.day))
-    finally:
+        claim_harvest_lock(settings, wait=True)
         time.sleep(settings.min_delay_seconds)
+        try:
+            with CourtClient(settings, bulk=False) as client:
+                for day in days:
+                    result = check_day(client, day, stop_on_text=args.monthly)
+                    if not args.monthly:
+                        print(result)
+                    counts = " ".join(f"{key}={value}" for key, value in result.items())
+                    if result["texts"]:
+                        log.warning("%s %s найден предполагаемый текст акта", day, counts)
+                        break
+                    if result["linked"]:
+                        outcome = "найдены ссылки на акты, текст в выборке не найден"
+                    elif not result["decisions"]:
+                        outcome = "нет рассмотренных дел в выборке"
+                    else:
+                        outcome = "тексты в выборке не найдены"
+                    log.info("%s %s %s", day, counts, outcome)
+        finally:
+            time.sleep(settings.min_delay_seconds)
+    except Exception as exc:  # noqa: BLE001 — журнал не должен содержать URL и данные дела
+        log.error("Проверка %s не удалась (%s)", day or "до первого запроса", type(exc).__name__)
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

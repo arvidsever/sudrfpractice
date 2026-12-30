@@ -1,0 +1,9 @@
+[Unit]
+Description=Ежемесячная проверка публикаций ВС ЛНР
+
+[Timer]
+OnCalendar=*-*-01 13:15:00 Europe/Moscow
+Persistent=true
+
+[Install]
+WantedBy=timers.target

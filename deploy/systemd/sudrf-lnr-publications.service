@@ -1,0 +1,10 @@
+[Unit]
+Description=Проверка появления текстов судебных актов ВС ЛНР
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=sudrf
+WorkingDirectory=/srv/sudrfpractice
+ExecStart=/srv/sudrfpractice/.venv/bin/python -m scripts.lnr_publications --monthly
+TimeoutStartSec=9h

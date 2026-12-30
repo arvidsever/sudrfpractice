@@ -58,6 +58,8 @@ class Verdict(Enum):
     THROTTLED = "throttled"
     #: Портал выводит служебную диагностику вместо дел.
     PORTAL_ERROR = "portal_error"
+    #: Форма сообщает, что не понимает параметры запроса картотеки.
+    INVALID_QUERY_FORMAT = "invalid_query_format"
     #: Служебная страница ГАС с отказом типа B при HTTP 403.
     REQUEST_REFUSED_B = "request_refused_b"
     #: Отсутствие или ошибка идентификатора не доказывают неверное прочтение кода.
@@ -96,6 +98,16 @@ def classify(html: str, *, vnkod: bool = False, http_status: int | None = None) 
         in " ".join(tree.text(separator=" ").split())
     ):
         return PageState(verdict=Verdict.REQUEST_REFUSED_B)
+
+    # Диагностика БД может быть вставлена внутрь неполной таблицы выдачи.
+    if "pg_query():" in html and "pg_fetch_assoc()" in html:
+        warnings = [node.next for node in tree.css("b") if node.text(strip=True) == "Warning"]
+        warning_texts = [" ".join(node.text().split()) for node in warnings if node is not None]
+        if any(text.startswith(": pg_query():") for text in warning_texts) and any(
+            text.startswith(": pg_fetch_assoc() expects parameter 1 to be resource, boolean given")
+            for text in warning_texts
+        ):
+            return PageState(verdict=Verdict.PORTAL_ERROR)
 
     if vnkod:
         empty = tree.css_first("#search_results h4")
@@ -151,6 +163,11 @@ def classify(html: str, *, vnkod: bool = False, http_status: int | None = None) 
         return PageState(verdict=Verdict.CAPTCHA_GATE)
     if _NO_DATA_MARKER in error_text or _NO_DATA_MARKER in html:
         return PageState(verdict=Verdict.NO_DATA)
+    content = tree.css_first("#content")
+    if content is not None and " ".join(content.text(separator=" ").split()) == (
+        "НЕВЕРНЫЙ ФОРМАТ ЗАПРОСА!"
+    ):
+        return PageState(verdict=Verdict.INVALID_QUERY_FORMAT)
     return PageState(verdict=Verdict.UNKNOWN)
 
 

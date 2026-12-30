@@ -158,7 +158,10 @@ def harvest_listing(
                 if response.status_code != 200:
                     status = "failed"
                     note = f"страница {page}: HTTP {response.status_code}, {state.verdict.value}"
-                    if response.status_code == 403:
+                    if response.status_code == 403 or state.verdict in (
+                        Verdict.PORTAL_ERROR,
+                        Verdict.INVALID_QUERY_FORMAT,
+                    ):
                         with engine.begin() as connection:
                             raw_id = store.save_raw_page(connection, record)
                         note += f", raw_page={raw_id}:{record.path}"
@@ -169,6 +172,9 @@ def harvest_listing(
                     status = "failed"
                     note = f"страница {page}: {state.verdict.value}"
                     client.back_off(court.domain, settings.cooldown_seconds, note)
+                    with engine.begin() as connection:
+                        raw_id = store.save_raw_page(connection, record)
+                    note += f", raw_page={raw_id}:{record.path}"
                     log.warning("%s: %s", court.domain, note)
                     break
 
@@ -176,12 +182,13 @@ def harvest_listing(
                     status = "failed"
                     if state.verdict is Verdict.NO_DATA:
                         status = "short" if pages_done else "empty"
-                    note = (
-                        f"страница {page}: {state.verdict.value}. "
-                        "Пустая выдача неотличима от кривого запроса — "
-                        "нужен контрольный запрос с заведомо непустым окном."
-                    )
-                    if state.verdict is Verdict.UNKNOWN:
+                    note = f"страница {page}: {state.verdict.value}"
+                    if state.verdict is not Verdict.INVALID_QUERY_FORMAT:
+                        note += (
+                            ". Пустая выдача неотличима от кривого запроса — "
+                            "нужен контрольный запрос с заведомо непустым окном."
+                        )
+                    if state.verdict in (Verdict.UNKNOWN, Verdict.INVALID_QUERY_FORMAT):
                         with engine.begin() as connection:
                             raw_id = store.save_raw_page(connection, record)
                         note += f", raw_page={raw_id}:{record.path}"

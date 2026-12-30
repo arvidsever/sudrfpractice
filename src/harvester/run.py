@@ -166,6 +166,9 @@ def _work_one_court(
             done += 1
             continue
 
+        defer_access_failure = defer_unavailable and (
+            result.failure_http_status == 403 or result.failure_verdict is Verdict.PORTAL_ERROR
+        )
         task_queue.complete(
             engine,
             task,
@@ -173,9 +176,9 @@ def _work_one_court(
             cases_found=result.cases,
             run_id=result.run_id,
             error=result.note,
-            # Отказ в доступе относится ко всему суду. Новая попытка только
-            # при следующем запуске индекса, даже если отказ пришёл на стр. 1.
-            refund=defer_unavailable and result.failure_http_status == 403,
+            # Временное ограничение и отказ доступа в индексе относятся
+            # ко всему суду, а не к выбранному окну.
+            refund=result.status == "throttled" or defer_access_failure,
         )
         totals.add(
             cases=result.cases,
@@ -184,6 +187,10 @@ def _work_one_court(
             throttled=result.status == "throttled",
         )
         done += 1
+        if result.status == "throttled" and not defer_unavailable and cooldown_left(domain) <= 0:
+            # Без паузы очередь немедленно вернула бы то же окно.
+            log.info("%s: суд отложен до следующего прогона", domain)
+            return None
         if defer_unavailable:
             if (
                 result.status == "failed"
@@ -194,11 +201,7 @@ def _work_one_court(
                 unknown_first_pages += 1
             else:
                 unknown_first_pages = 0
-            if (
-                result.status == "throttled"
-                or result.failure_http_status == 403
-                or unknown_first_pages >= 2
-            ):
+            if result.status == "throttled" or defer_access_failure or unknown_first_pages >= 2:
                 log.info("%s: суд отложен до следующего прогона", domain)
                 return None
 

@@ -105,6 +105,8 @@ def test_throttling_is_its_own_verdict(temporarily_unavailable: str) -> None:
         ("ksoyu_jrs_database_error", Verdict.PORTAL_ERROR),
         ("ksoyu_uln_query_output", Verdict.PORTAL_ERROR),
         ("ksoyu_amr_portal_error", Verdict.PORTAL_ERROR),
+        ("chn_invalid_query_format", Verdict.INVALID_QUERY_FORMAT),
+        ("nvg_database_error_listing", Verdict.PORTAL_ERROR),
     ],
 )
 def test_portal_diagnostics_are_not_empty_or_captcha_challenges(name, verdict):
@@ -112,3 +114,23 @@ def test_portal_diagnostics_are_not_empty_or_captcha_challenges(name, verdict):
 
     html = (Path(__file__).parent / "fixtures" / f"{name}.html").read_text(encoding="utf-8")
     assert classify(html).verdict is verdict
+
+
+def test_invalid_query_format_requires_exact_content():
+    assert classify('<div id="content"> НЕВЕРНЫЙ  ФОРМАТ\nЗАПРОСА! </div>').verdict is (
+        Verdict.INVALID_QUERY_FORMAT
+    )
+    assert classify('<div id="content">НЕВЕРНЫЙ ФОРМАТ ЗАПРОСА! подробнее</div>').verdict is (
+        Verdict.UNKNOWN
+    )
+    assert classify("<div>НЕВЕРНЫЙ ФОРМАТ ЗАПРОСА!</div>").verdict is Verdict.UNKNOWN
+
+
+def test_database_diagnostics_must_be_warning_nodes():
+    text = "pg_query(): pg_fetch_assoc() expects parameter 1 to be resource, boolean given"
+    assert classify(f'<table id="tablcont"><tr><td>{text}</td></tr></table>').verdict is (
+        Verdict.LISTING
+    )
+    assert classify('<b>Warning</b>:  pg_query(): in <table id="tablcont"></table>').verdict is (
+        Verdict.LISTING
+    )

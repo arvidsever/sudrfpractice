@@ -240,6 +240,7 @@ def test_empty_second_page_is_short(db_settings, monkeypatch, listing_acts, list
         ("ksoyu_jrs_database_error", "portal_error"),
         ("ksoyu_uln_query_output", "portal_error"),
         ("ksoyu_amr_portal_error", "portal_error"),
+        ("nvg_database_error_listing", "portal_error"),
     ],
 )
 def test_portal_diagnostic_stops_collection(db_settings, monkeypatch, fixture_name, verdict):
@@ -255,8 +256,43 @@ def test_portal_diagnostic_stops_collection(db_settings, monkeypatch, fixture_na
     assert result.status == "failed"
     assert result.cases == 0
     assert verdict in result.note
+    if verdict == "portal_error":
+        assert "raw_page=" in result.note
+        engine = create_engine(db_settings.database_url)
+        with engine.connect() as connection:
+            archived = connection.execute(select(raw_page.c.id, raw_page.c.path)).all()
+        assert any(f"raw_page={row.id}:{row.path}" in result.note for row in archived)
+        engine.dispose()
     get.assert_called_once()
-    pause.assert_called_once_with("2kas.sudrf.ru", db_settings.cooldown_seconds, result.note)
+    pause.assert_called_once()
+    assert pause.call_args.args[:2] == ("2kas.sudrf.ru", db_settings.cooldown_seconds)
+    assert result.note.startswith(pause.call_args.args[2])
+
+
+def test_invalid_query_format_is_archived_as_failed(db_settings, monkeypatch):
+    from pathlib import Path
+    from unittest.mock import Mock
+
+    from harvester.guards import Verdict
+
+    html = (Path(__file__).parent / "fixtures" / "chn_invalid_query_format.html").read_text(
+        encoding="utf-8"
+    )
+    get = Mock(return_value=Response("https://2kas.sudrf.ru/", 200, html.encode("cp1251")))
+    pause = Mock()
+    monkeypatch.setattr("harvester.http.CourtClient.get", get)
+    monkeypatch.setattr("harvester.http.CourtClient.back_off", pause)
+    result = _harvest(db_settings)
+    assert result.status == "failed"
+    assert result.failure_verdict is Verdict.INVALID_QUERY_FORMAT
+    assert "raw_page=" in result.note
+    assert "Пустая выдача" not in result.note
+    engine = create_engine(db_settings.database_url)
+    with engine.connect() as connection:
+        archived = connection.execute(select(raw_page.c.id, raw_page.c.path)).one()
+    assert f"raw_page={archived.id}:{archived.path}" in result.note
+    engine.dispose()
+    pause.assert_not_called()
 
 
 def test_captcha_refusals_are_saved_and_linked_to_failed_run(
